@@ -1,0 +1,73 @@
+-- MySQL 5.7.44. Select the application database before importing this file.
+CREATE TABLE IF NOT EXISTS users (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  phone VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  disabled TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (id), UNIQUE KEY users_name (name), UNIQUE KEY users_phone (phone)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  uid INT UNSIGNED NOT NULL, expires_at BIGINT UNSIGNED NOT NULL, created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (token_hash), KEY sessions_uid (uid), KEY sessions_expiry (expires_at),
+  CONSTRAINT sessions_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS external_identities (
+  issuer VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  subject VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  uid INT UNSIGNED NOT NULL, created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (issuer, subject), UNIQUE KEY external_identity_user (uid, issuer),
+  CONSTRAINT external_identity_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS campus_auth_requests (
+  request_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  issuer VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  challenge CHAR(43) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  uid INT UNSIGNED NULL, session_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  expires_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (request_hash), KEY campus_auth_expiry (expires_at), KEY campus_auth_user (uid),
+  CONSTRAINT campus_auth_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS sms_codes (
+  phone VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  code_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  expires_at BIGINT UNSIGNED NOT NULL, attempts INT UNSIGNED NOT NULL DEFAULT 0, last_sent_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (phone), KEY sms_codes_expiry (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS timetables (
+  uid INT UNSIGNED NOT NULL, payload LONGTEXT NOT NULL, updated_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (uid), CONSTRAINT timetables_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS shares (
+  code CHAR(6) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  uid INT UNSIGNED NULL, payload LONGTEXT NOT NULL, expires_at BIGINT UNSIGNED NOT NULL, created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (code), KEY shares_expiry (expires_at), KEY shares_uid (uid),
+  CONSTRAINT shares_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS push_bindings (
+  uid INT UNSIGNED NOT NULL,
+  client_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  app_type VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  updated_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (uid, app_type), UNIQUE KEY push_client_unique (client_id),
+  CONSTRAINT push_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS admins (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (id), UNIQUE KEY admins_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  admin_id INT UNSIGNED NOT NULL, expires_at BIGINT UNSIGNED NOT NULL, created_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (token_hash), KEY admin_sessions_admin (admin_id), KEY admin_sessions_expiry (expires_at),
+  CONSTRAINT admin_sessions_admin_fk FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS app_settings (
+  setting_key VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  value LONGTEXT NOT NULL, updated_at BIGINT UNSIGNED NOT NULL, PRIMARY KEY (setting_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;

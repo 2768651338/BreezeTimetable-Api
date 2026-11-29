@@ -1,0 +1,7 @@
+/data/
+/node_modules/
+/.env
+/admin-web/node_modules/
+/admin-web/.nuxt/
+/admin-web/.output/
+/admin-web/dist/
