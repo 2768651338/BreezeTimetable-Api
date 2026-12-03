@@ -227,6 +227,136 @@ test('malformed requests and unconfigured external integrations fail explicitly'
   assert.equal((await call('/does-not-exist', { token: fresh.token })).status, 404);
 });
 
+test('timetable AI parsing stays unconfigured, rejects bad input and never leaks credentials', async () => {
+  const fresh = await login('owner', 'correct-horse-battery');
+  // 真实教务页面内容必然含换行与制表符；旧实现在此返回 400「长度或格式无效」，属功能回归。
+  const multiline = '周次   星期一   星期二\n\n第一大节(1-2)\n\t软件质量保证与测试 \n  老师:周加全讲师;时间:1-10周[1-3节];地点:科教楼';
+  const aiOk = await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: multiline } });
+  assert.equal(aiOk.status, 503, '多行内容必须通过控制符校验，只因未配置 AI 返回 503');
+
+  // 安全边界不能因放行多行而削弱
+  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: 'abc\u0000def' } })).status, 400);
+  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: 'abc\u001b[31mdef' } })).status, 400);
+  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: 'x'.repeat(201 * 1024) } })).status, 400);
+  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', fields: { scene: 'timetable', context: multiline } })).status, 401);
+
+  // 新接口在未配置时同样明确 503，绝不假装成功
+  assert.equal((await call('/timetable/parseEduAi', { method: 'POST', token: fresh.token, fields: { token: fresh.token, content: multiline } })).status, 503);
+  assert.equal((await call('/timetable/parseEduAi', { method: 'POST', fields: { content: multiline } })).status, 401);
+
+  const info = await call('/timetable/eduAiInfo', { token: fresh.token });
+  assert.equal(info.status, 200);
+  assert.equal(info.body.data.enabled, false);
+  assert.ok(Number.isInteger(info.body.data.maxInputBytes) && info.body.data.maxInputBytes >= 32 * 1024);
+  assert.ok(Number.isInteger(info.body.data.maxParts) && info.body.data.maxParts >= 1);
+  assert.equal((await call('/timetable/eduAiInfo')).status, 401);
+  // 能力探测接口不得暴露 provider 与密钥
+  const infoText = JSON.stringify(info.body);
+  assert.ok(!/apiKey|apikey|sk-|Bearer|model|baseUrl/i.test(infoText));
+});
+
+test('adapted schools parse deterministically on the server and reject non-timetable pages', async () => {
+  const fresh = await login('owner', 'correct-horse-battery');
+  // 强智结构：表头含星期列，单元格带 qz-hasCourse-title 与「老师:…;时间:…;地点:…」详情
+  const qz = '<table class="qz-weeklyTable"><thead><tr>' +
+    '<th>周次</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>' +
+    '</tr></thead><tbody><tr>' +
+    '<td>第一大节(1-2)</td>' +
+    '<td rowspan="2" class="qz-hasCourse"><ul class="courselists">' +
+    '<li><div class="qz-hasCourse-title">课程甲</div><p><span class="qz-hasCourse-detailitem">老师:教师甲;时间:1-10周[1-3节];地点:教学楼A101</span></p></li>' +
+    '<li><div class="qz-hasCourse-title">课程乙</div><p><span class="qz-hasCourse-detailitem">老师:教师乙;时间:1-9周(单)[1-2节];地点:教学楼B202</span></p></li>' +
+    '</ul></td>' +
+    '<td class="qz-hasCourse"><div class="qz-hasCourse-title">课程丙</div>' +
+    '<p><span class="qz-hasCourse-detailitem">老师:教师丙;时间:12-16周[3-4节];地点:教学楼C303</span></p></td>' +
+    '<td></td><td></td><td></td><td></td><td></td></tr></tbody></table>';
+  const parsed = await call('/timetable/parseEdu', { method: 'POST', token: fresh.token, fields: { token: fresh.token, schoolId: 'gxstnu', html: qz } });
+  assert.equal(parsed.status, 200, 'gxstnu 方式一必须能解析，旧实现直接 400 该学校请在客户端内直接解析');
+  assert.equal(parsed.body.data.system, 'qz');
+  const courses = parsed.body.data.courses;
+  assert.equal(courses.length, 3);
+  const byName = Object.fromEntries(courses.map((c) => [c.courseName, c]));
+  assert.equal(byName['课程甲'].dayIndex, 0);
+  assert.deepEqual(byName['课程甲'].sections, { start: 1, end: 3 });
+  assert.deepEqual(byName['课程甲'].weeks, [{ start: 1, end: 10 }]);
+  assert.equal(Object.hasOwn(byName['课程甲'], 'startSection'), false, '输出的必须是客户端协议结构而非扁平字段');
+  // 单双周必须展开成显式周次，不能退化成全部周次
+  assert.deepEqual(byName['课程乙'].weeks, [
+    { start: 1, end: 1 }, { start: 3, end: 3 }, { start: 5, end: 5 },
+    { start: 7, end: 7 }, { start: 9, end: 9 }
+  ]);
+  assert.equal(byName['课程丙'].dayIndex, 1);
+  assert.deepEqual(byName['课程丙'].sections, { start: 3, end: 4 });
+  for (const course of courses) {
+    assert.ok(course.courseName && course.weeks.length > 0);
+    assert.ok(course.dayIndex >= 0 && course.dayIndex <= 6);
+    assert.ok(course.sections.start >= 1 && course.sections.end >= course.sections.start);
+    assert.ok(course.weeks.every((range) => range.start >= 1 && range.end >= range.start && range.end <= 52));
+  }
+
+  // 非课表页面必须明确失败，不能产出空成功或编造课程
+  const notTimetable = await call('/timetable/parseEdu', { method: 'POST', token: fresh.token, fields: { token: fresh.token, schoolId: 'gxstnu', html: '<html><body>请先登录</body></html>' } });
+  assert.equal(notTimetable.status, 422);
+  assert.match(notTimetable.body.msg, /未识别到|二维表/);
+  // 空课表也不能伪装成成功
+  const emptyTable = qz.replace(/qz-hasCourse/g, 'qz-default');
+  assert.equal((await call('/timetable/parseEdu', { method: 'POST', token: fresh.token, fields: { token: fresh.token, schoolId: 'gxstnu', html: emptyTable } })).status, 422);
+});
+
+test('AI credentials are masked in admin responses and excluded from the public config', async () => {
+  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: process.env.TEST_ADMIN_PASSWORD || 'migration-test-admin-password-2026' } });
+  const adminToken = adminLogin.body.data.token;
+  const headers = { 'X-Admin-Token': adminToken };
+  const secretValue = 'sk-integration-must-never-leak-9876';
+  await db.run("INSERT INTO app_settings(setting_key, value, updated_at) VALUES('ai.apiKey', ?, ?), ('ai.model', ?, ?), ('ai.baseUrl', ?, ?)",
+    [secretValue, Date.now(), 'integration-model', Date.now(), 'https://example.invalid/v1', Date.now()]);
+  try {
+    // 公开接口绝不能带出任何 ai.* 键
+    const publicConfig = await call('/system/app', { query: { key: 'ebBPeQnm' } });
+    assert.equal(publicConfig.status, 200);
+    assert.ok(!JSON.stringify(publicConfig.body).includes(secretValue));
+    assert.ok(!/"ai\./.test(JSON.stringify(publicConfig.body)));
+
+    // 管理后台只回状态与掩码，密钥明文不可回读
+    const config = await call('/admin/api/config', { headers });
+    assert.equal(config.status, 200);
+    assert.ok(!JSON.stringify(config.body).includes(secretValue));
+    assert.equal(config.body.data.aiApiKeySet, true);
+    assert.match(config.body.data.aiApiKeyMasked, /\*/);
+    assert.equal(Object.hasOwn(config.body.data, 'ai.apiKey'), false);
+
+    const integrations = await call('/admin/api/integrations', { headers });
+    assert.equal(integrations.status, 200);
+    assert.ok(!JSON.stringify(integrations.body).includes(secretValue));
+    assert.equal(integrations.body.data.ai.apiKeySet, true);
+    assert.match(integrations.body.data.ai.apiKeyMasked, /\*/);
+    assert.equal(integrations.body.data.ai.source, 'database', '库内配置必须优先于环境变量');
+    assert.ok(integrations.body.data.usage && typeof integrations.body.data.usage.total === 'number');
+
+    // 保存时空密钥表示保持原值，显式清除才删除
+    const sv = await call('/admin/api/integrations', { method: 'POST', headers, fields: {
+      baseUrl: 'https://example.invalid/v1', model: 'integration-model', apiKey: '', timeoutMs: '60000',
+      maxInputBytes: '262144', enabled: '1', csrf: adminToken
+    } });
+    assert.equal(sv.body.code, 1);
+    assert.equal((await call('/admin/api/integrations', { headers })).body.data.ai.apiKeySet, true, '留空不应清除密钥');
+
+    // 后台下调上限后必须真正拦住请求，否则 eduAiInfo 的返回值只是展示值而非约束。
+    const lowered = await call('/admin/api/integrations', { method: 'POST', headers, fields: {
+      baseUrl: 'https://example.invalid/v1', model: 'integration-model', apiKey: '', timeoutMs: '60000',
+      maxInputBytes: String(32 * 1024), enabled: '1', csrf: adminToken
+    } });
+    assert.equal(lowered.body.code, 1);
+    const owner = await login('owner', 'correct-horse-battery');
+    const oversized = 'x'.repeat(40 * 1024);
+    const blocked = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token, fields: { content: oversized } });
+    assert.equal(blocked.status, 413, '超过后台设定上限必须拒绝，不能只依赖 1 MiB 硬上限');
+    assert.match(blocked.body.msg, /32 KiB/);
+    assert.equal((await call('/timetable/eduAiInfo', { token: owner.token })).body.data.maxInputBytes, 32 * 1024);
+  } finally {
+    await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'ai.%'");
+  }
+});
+
 test('real MySQL identity resolution: independent accounts, repeat login, binding conflicts and concurrency', async () => {
   // This exercises actual SQL transactions, not third-party authorization. These are isolated test identities.
   const issuer = 'https://campus-identity-integration.invalid/';

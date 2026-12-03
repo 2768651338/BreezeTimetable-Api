@@ -89,7 +89,8 @@ async function migrate(file, env = process.env) {
     const [tableRows] = await mysqlConnection.execute(
       'SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = \'BASE TABLE\''
     );
-    const expectedTables = new Set([...TABLES.map((table) => table.targetName || table.name), 'external_identities', 'campus_auth_requests']);
+    // 迁移目标库只允许出现 migrate 会写入的表，外加仅供服务端使用的附属表。
+    const expectedTables = new Set([...TABLES.map((table) => table.targetName || table.name), 'external_identities', 'campus_auth_requests', 'edu_ai_log']);
     if (tableRows.length !== expectedTables.size || tableRows.some((row) => !expectedTables.has(row.table_name))) {
       throw new Error('MySQL 目标数据库包含非迁移目标表；拒绝写入');
     }

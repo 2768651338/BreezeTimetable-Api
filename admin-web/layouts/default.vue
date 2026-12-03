@@ -12,7 +12,7 @@
           <el-menu-item index="/dashboard"><el-icon><HomeFilled /></el-icon><span>仪表盘</span></el-menu-item>
           <el-sub-menu index="users"><template #title><el-icon><UserFilled /></el-icon><span>用户模块</span></template><el-menu-item index="/users">用户管理</el-menu-item></el-sub-menu>
           <el-sub-menu index="timetable"><template #title><el-icon><Calendar /></el-icon><span>课表模块</span></template><el-menu-item index="/backups">云端备份</el-menu-item><el-menu-item index="/shares">分享口令</el-menu-item></el-sub-menu>
-          <el-sub-menu index="app"><template #title><el-icon><Menu /></el-icon><span>应用模块</span></template><el-menu-item index="/config">应用配置</el-menu-item><el-menu-item index="/security">账号安全</el-menu-item></el-sub-menu>
+          <el-sub-menu index="app"><template #title><el-icon><Menu /></el-icon><span>应用模块</span></template><el-menu-item index="/config">应用配置</el-menu-item><el-menu-item index="/integrations">AI 解析</el-menu-item><el-menu-item index="/security">账号安全</el-menu-item></el-sub-menu>
         </el-menu>
       </aside>
       <main class="page-main">
@@ -39,7 +39,7 @@ const route = useRoute()
 const { token, name, mustChangePassword, request } = useAdmin()
 const menuShow = ref(false)
 const exiting = ref(false)
-const labels = { '/dashboard':'仪表盘', '/users':'用户管理', '/backups':'云端备份', '/shares':'分享口令', '/config':'应用配置', '/security':'账号安全' }
+const labels = { '/dashboard':'仪表盘', '/users':'用户管理', '/backups':'云端备份', '/shares':'分享口令', '/config':'应用配置', '/integrations':'AI 解析', '/security':'账号安全' }
 const tabs = ref([{path:'/dashboard',name:'仪表盘'}])
 onMounted(() => {
   token.value = sessionStorage.getItem('adminToken') || ''

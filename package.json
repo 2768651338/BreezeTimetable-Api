@@ -3,15 +3,18 @@
   "version": "1.0.0",
   "private": true,
   "description": "Independent backend for Wanfeng Timetable",
-  "engines": { "node": ">=24.15.0" },
+  "engines": {
+    "node": ">=24.15.0"
+  },
   "scripts": {
     "start": "node src/start.js",
     "start:api": "node src/server.js",
     "install:admin": "npm --prefix admin-web install",
-    "check": "node --check src/brand.js && node --check src/server.js && node --check src/start.js && node --check src/app.js && node --check src/db.js && node --check src/auth.js && node --check src/campus-auth.js && node --check src/integrations.js && node --check src/admin.js && node --check src/init-db.js && node --check src/migrate-sqlite.js && node --check test/e2e.test.js",
+    "check": "node --check src/brand.js && node --check src/server.js && node --check src/start.js && node --check src/app.js && node --check src/db.js && node --check src/auth.js && node --check src/campus-auth.js && node --check src/integrations.js && node --check src/edu-ai.js && node --check src/edu-parse.js && node --check src/admin.js && node --check src/init-db.js && node --check src/migrate-sqlite.js && node --check test/e2e.test.js && node --check test/edu-ai.test.js && node --check test/edu-parse.test.js",
     "test": "node --experimental-sqlite --test --test-isolation=none test/e2e.test.js",
     "db:init": "node src/init-db.js",
-    "db:migrate:sqlite": "node --experimental-sqlite src/migrate-sqlite.js"
+    "db:migrate:sqlite": "node --experimental-sqlite src/migrate-sqlite.js",
+    "test:protocol": "node --test test/edu-ai.test.js test/edu-parse.test.js"
   },
   "dependencies": {
     "mysql2": "3.15.3"

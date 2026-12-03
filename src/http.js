@@ -12,6 +12,21 @@ function text(value, max, name, required = false) {
   return result;
 }
 
+/**
+ * 课件页面、教务页面与 AI 输入是多行文本，必须允许换行与制表符。
+ * text() 拒绝全部 C0 控制符，不能用于这些内容字段；此函数只拒绝 NUL、
+ * 其余不可见控制符与 DEL，保留 \t \n \r，避免真实课表内容被判为格式无效。
+ */
+function multilineText(value, max, name, required = false) {
+  if (typeof value !== 'string') throw new HttpError(400, `${name}格式无效`);
+  const result = value.trim();
+  if (required && !result) throw new HttpError(400, `${name}不能为空`);
+  if (Buffer.byteLength(result) > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(result)) {
+    throw new HttpError(400, `${name}长度或格式无效`);
+  }
+  return result;
+}
+
 function safeJson(value, maxBytes = 4_000_000) {
   if (typeof value !== 'string' || Buffer.byteLength(value) > maxBytes) throw new HttpError(413, '课表数据过大');
   let data;
@@ -63,4 +78,4 @@ function send(res, status, body, headers = {}) {
 function ok(res, data, extra = {}) { send(res, 200, { code: 1, data, msg: 'success', ...extra }); }
 function fail(res, status, msg, code = status, extra = {}) { send(res, status, { code, msg, ...extra }); }
 
-module.exports = { HttpError, text, safeJson, readBody, send, ok, fail };
+module.exports = { HttpError, text, multilineText, safeJson, readBody, send, ok, fail };

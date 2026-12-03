@@ -4,14 +4,18 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { createDatabase } = require('./db');
 const { hashPassword, verifyPassword, issueSession, requireUser } = require('./auth');
-const { HttpError, text, safeJson, readBody, ok, fail } = require('./http');
-const { sendSms, aiSuggest, verifyUniVerify } = require('./integrations');
+const { HttpError, text, multilineText, safeJson, readBody, ok, fail } = require('./http');
+const { request, sendSms, aiSuggest, verifyUniVerify, isAiSettingKey, resolveAiSettings } = require('./integrations');
+const { parseTimetable, PART_LIMIT } = require('./edu-ai');
+const { parseDeterministic } = require('./edu-parse');
 const { handleAdmin } = require('./admin');
 const { APP_NAME, rebrand } = require('./brand');
 const { createCampusRequest, exchangeCampusAuthorization, campusStatus } = require('./campus-auth');
 
 async function appConfig(env, db) {
   const saved = Object.fromEntries((await db.all('SELECT setting_key, value FROM app_settings')).map((row) => [row.setting_key, row.value]));
+  // 公开接口绝不能带出 AI 等第三方凭据；整表摊开时必须显式剔除。
+  for (const key of Object.keys(saved)) { if (isAiSettingKey(key)) delete saved[key]; }
   const website = env.PUBLIC_URL;
   const config = {
     keyKey: 'ebBPeQnm', name: APP_NAME, description: APP_NAME + '帮助你管理课程与考试，支持教务导入、课表分享、云端备份与恢复，并提供课前提醒、桌面小组件和课程时钟。',
@@ -24,8 +28,36 @@ async function appConfig(env, db) {
   return config;
 }
 
-async function loginResponse(db, user, env) {
-  if (user.disabled) throw new HttpError(403, '账号已停用');
+/**
+ * AI 解析限流：按「逻辑解析」计数，一次请求内即使多段分片也只算一次，
+ * 避免分片把用户额度瞬间打满。仅在进程内滑动窗口计数，不落库。
+ */
+const eduAiHits = new Map();
+const EDU_AI_HOUR_LIMIT = 10;
+const EDU_AI_DAY_LIMIT = 30;
+const EDU_AI_HOUR_MS = 3600_000;
+const EDU_AI_DAY_MS = 86400_000;
+
+function checkEduAiRate(uid) {
+  const now = Date.now();
+  const hits = (eduAiHits.get(uid) || []).filter((at) => now - at < EDU_AI_DAY_MS);
+  const hourly = hits.filter((at) => now - at < EDU_AI_HOUR_MS).length;
+  if (hourly >= EDU_AI_HOUR_LIMIT) throw new HttpError(429, `AI 解析每小时最多 ${EDU_AI_HOUR_LIMIT} 次，请稍后再试`);
+  if (hits.length >= EDU_AI_DAY_LIMIT) throw new HttpError(429, `AI 解析每天最多 ${EDU_AI_DAY_LIMIT} 次，请稍后再试`);
+  hits.push(now);
+  eduAiHits.set(uid, hits);
+  if (eduAiHits.size > 10_000) {
+    for (const [key, value] of eduAiHits) { if (!value.some((at) => now - at < EDU_AI_DAY_MS)) eduAiHits.delete(key); }
+  }
+}
+
+/** 记录 AI 解析结果用于容量与失败率观测；绝不写入课表原文或个人课表内容。 */
+async function recordEduAi(db, uid, row) {
+  await db.run('INSERT INTO edu_ai_log(uid, created_at, input_bytes, parts, courses, notices, outcome, duration_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+    [uid, Date.now(), row.inputBytes, row.parts, row.courses, row.notices, row.outcome, row.durationMs]);
+}
+
+async function loginResponse(db, user, env) {  if (user.disabled) throw new HttpError(403, '账号已停用');
   const uid = user.uid || user.id;
   return { token: await issueSession(db, uid, Number(env.SESSION_DAYS || 30)), uid, name: user.name, userInfo: { uid, name: user.name } };
 }
@@ -234,12 +266,59 @@ async function createApp(options = {}) {
       if (route === '/userRelation/partnerTimetable' && req.method === 'GET') throw new HttpError(404, '暂无伙伴关系');
       if (route === '/exam/myExams' && req.method === 'GET') { ok(res, { list: [] }); return; }
       if (route === '/timetable/parseEdu' && req.method === 'POST') {
-        if (text(form.schoolId, 50, '学校', true) !== 'guat') throw new HttpError(400, '该学校请在客户端内直接解析');
-        const content = await aiSuggest(text(form.html, 200 * 1024, '课表页面', true), env); ok(res, { courses: JSON.parse(content).courses }); return;
+        const school = text(form.schoolId, 50, '学校', true);
+        const page = multilineText(form.html, 2 * 1024 * 1024, '课表页面', true);
+        // 已适配学校走服务端确定性解析：不消耗 AI 额度，也不把课表交给第三方模型。
+        if (school === 'guat' || school === 'gxstnu' || school === 'auto') {
+          const parsed = parseDeterministic(page);
+          ok(res, { courses: parsed.courses, system: parsed.system }); return;
+        }
+        const content = await aiSuggest(page, env, db); ok(res, { courses: JSON.parse(content).courses }); return;
       }
       if (route === '/gpt/aiSuggest' && req.method === 'POST') {
         if (text(form.scene, 50, '场景', true) !== 'timetable') throw new HttpError(400, '不支持的 AI 场景');
-        ok(res, { content: await aiSuggest(text(form.context, 200 * 1024, '内容', true), env) }); return;
+        ok(res, { content: await aiSuggest(multilineText(form.context, 200 * 1024, '内容', true), env, db) }); return;
+      }
+      if (route === '/timetable/eduAiInfo' && req.method === 'GET') {
+        const settings = await resolveAiSettings(env, db);
+        ok(res, { enabled: settings.configured, maxInputBytes: settings.maxInputBytes, maxParts: PART_LIMIT }); return;
+      }
+      if (route === '/timetable/parseEduAi' && req.method === 'POST') {
+        const started = Date.now();
+        const settings = await resolveAiSettings(env, db);
+        if (!settings.configured) throw new HttpError(503, 'AI 服务尚未配置');
+        const raw = multilineText(form.content, 1024 * 1024, '课表内容', true);
+        // 后台可把上限下调到 32 KiB；发布前必须真正生效，否则 eduAiInfo 的承诺只是展示值。
+        if (Buffer.byteLength(raw) > settings.maxInputBytes) {
+          throw new HttpError(413, `课表内容超过 ${Math.floor(settings.maxInputBytes / 1024)} KiB 上限，请仅提交当前学期课表页`);
+        }
+        const limits = {
+          maxWeek: form.maxWeek === undefined ? undefined : Number(form.maxWeek),
+          sectionCount: form.sectionCount === undefined ? undefined : Number(form.sectionCount)
+        };
+        if (limits.maxWeek !== undefined && (!Number.isInteger(limits.maxWeek) || limits.maxWeek < 1 || limits.maxWeek > 52)) {
+          throw new HttpError(400, '本地总周数无效');
+        }
+        if (limits.sectionCount !== undefined && (!Number.isInteger(limits.sectionCount) || limits.sectionCount < 1 || limits.sectionCount > 256)) {
+          throw new HttpError(400, '本地时间模板节数无效');
+        }
+        checkEduAiRate(user.uid);
+        const inputBytes = Buffer.byteLength(raw);
+        let result;
+        try {
+          result = await parseTimetable(raw, { ...settings, request }, limits);
+        } catch (error) {
+          await recordEduAi(db, user.uid, {
+            inputBytes, parts: error?.parts || 1, courses: 0, notices: 0,
+            outcome: error instanceof HttpError ? String(error.status) : 'error', durationMs: Date.now() - started
+          }).catch(() => {});
+          throw error;
+        }
+        await recordEduAi(db, user.uid, {
+          inputBytes, parts: result.attempts, courses: result.courses.length,
+          notices: result.notices.length, outcome: 'ok', durationMs: Date.now() - started
+        }).catch(() => {});
+        ok(res, { courses: result.courses, notices: result.notices }); return;
       }
       throw new HttpError(404, '接口不存在');
     } catch (error) {

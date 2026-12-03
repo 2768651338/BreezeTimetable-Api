@@ -71,3 +71,12 @@ CREATE TABLE IF NOT EXISTS app_settings (
   setting_key VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   value LONGTEXT NOT NULL, updated_at BIGINT UNSIGNED NOT NULL, PRIMARY KEY (setting_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+-- 教务 AI 解析观测：只记录容量与结果指标，绝不存储课表原文或个人课表内容。
+CREATE TABLE IF NOT EXISTS edu_ai_log (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, uid BIGINT UNSIGNED NOT NULL,
+  created_at BIGINT UNSIGNED NOT NULL, input_bytes INT UNSIGNED NOT NULL,
+  parts TINYINT UNSIGNED NOT NULL, courses SMALLINT UNSIGNED NOT NULL,
+  notices SMALLINT UNSIGNED NOT NULL, outcome VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  duration_ms INT UNSIGNED NOT NULL, PRIMARY KEY (id),
+  KEY edu_ai_log_uid_time (uid, created_at), KEY edu_ai_log_time (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;

@@ -4,6 +4,14 @@ const { hashPassword, verifyPassword, newToken } = require('./auth');
 const { tokenHash } = require('./db');
 const { HttpError, text, readBody, ok } = require('./http');
 const { rebrand } = require('./brand');
+const { resolveAiSettings } = require('./integrations');
+
+/** 密钥只展示首尾少量字符，任何响应都不回显明文。 */
+function maskSecret(secret) {
+  const value = String(secret);
+  if (value.length <= 8) return '*'.repeat(value.length);
+  return value.slice(0, 3) + '*'.repeat(Math.min(12, value.length - 6)) + value.slice(-4);
+}
 
 async function administrator(db, req) {
   const token = req.headers['x-admin-token'];
@@ -83,7 +91,8 @@ async function handleAdmin(req, res, db, url, env) {
     const row = await db.get('SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM timetables) AS backups, ' +
       '(SELECT COUNT(*) FROM shares) AS shares, (SELECT COUNT(*) FROM sessions) AS sessions, ' +
       '(SELECT COUNT(*) FROM sessions WHERE expires_at > ?) AS activeSessions', [Date.now()]);
-    ok(res, { ...row, integrations: { sms: false, ai: Boolean(env.AI_API_KEY && env.AI_MODEL), uniVerify: Boolean(env.UNIVERIFY_VERIFY_URL) }, administrator: admin.name }); return true;
+    const ai = await resolveAiSettings(env, db);
+    ok(res, { ...row, integrations: { sms: false, ai: ai.configured, uniVerify: Boolean(env.UNIVERIFY_VERIFY_URL) }, administrator: admin.name }); return true;
   }
   if (route === '/admin/api/users' && req.method === 'GET') {
     const query = text(url.searchParams.get('q') || '', 100, '搜索内容');
@@ -142,6 +151,11 @@ async function handleAdmin(req, res, db, url, env) {
     const rows = await db.all('SELECT setting_key, value FROM app_settings');
     const config = Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
     config.name = rebrand(config.name); config.description = rebrand(config.description);
+    // AI 密钥只回状态与掩码，绝不回显明文（管理员也无法通过响应读回）。
+    const apiKey = typeof config['ai.apiKey'] === 'string' ? config['ai.apiKey'] : '';
+    delete config['ai.apiKey'];
+    config.aiApiKeySet = Boolean(apiKey);
+    config.aiApiKeyMasked = apiKey ? maskSecret(apiKey) : '';
     ok(res, config); return true;
   }
   if (route === '/admin/api/config' && req.method === 'POST') {
@@ -161,6 +175,51 @@ async function handleAdmin(req, res, db, url, env) {
       for (const [key, value] of Object.entries(config)) await tx.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?) ' +
         'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)', [key, value, Date.now()]);
     }); ok(res, null); return true;
+  }
+  if (route === '/admin/api/integrations' && req.method === 'GET') {
+    const settings = await resolveAiSettings(env, db);
+    const usage = await db.get('SELECT COUNT(*) AS total, ' +
+      "SUM(outcome = 'ok') AS ok, SUM(created_at > ?) AS recent FROM edu_ai_log", [Date.now() - 7 * 86400_000]);
+    ok(res, {
+      ai: {
+        configured: settings.configured, source: settings.source, baseUrl: settings.baseUrl,
+        model: settings.model, timeoutMs: settings.timeoutMs, maxInputBytes: settings.maxInputBytes,
+        apiKeySet: Boolean(settings.apiKey), apiKeyMasked: settings.apiKey ? maskSecret(settings.apiKey) : ''
+      },
+      usage: { total: usage?.total || 0, ok: usage?.ok || 0, recent: usage?.recent || 0 }
+    }); return true;
+  }
+  if (route === '/admin/api/integrations' && req.method === 'POST') {
+    const form = await readBody(req, 8192); mutation(req, form);
+    const current = await resolveAiSettings(env, db);
+    const baseUrl = text(form.baseUrl, 2048, 'AI 服务地址');
+    if (baseUrl) {
+      const parsed = safeUrl(baseUrl);
+      if (!parsed.startsWith('https://')) throw new HttpError(400, 'AI 服务地址必须使用 HTTPS');
+    }
+    const model = text(form.model, 200, 'AI 模型');
+    const timeoutMs = Number(form.timeoutMs || 60000);
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 120_000) throw new HttpError(400, '超时须为 10 至 120 秒');
+    const maxInputBytes = Number(form.maxInputBytes || 256 * 1024);
+    if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes < 32 * 1024 || maxInputBytes > 1024 * 1024) {
+      throw new HttpError(400, '输入上限须为 32 KiB 至 1 MiB');
+    }
+    // 密钥留空表示保持原值；只有显式清除才删除，避免误清导致解析不可用。
+    const submittedKey = typeof form.apiKey === 'string' ? form.apiKey.trim() : '';
+    const clearKey = String(form.clearApiKey || '') === '1';
+    let apiKey = current.apiKey;
+    if (clearKey) apiKey = '';
+    else if (submittedKey) apiKey = text(submittedKey, 1024, 'AI 密钥');
+    const enabled = String(form.enabled ?? '1') === '1';
+    const rows = {
+      'ai.baseUrl': baseUrl, 'ai.model': model, 'ai.timeoutMs': String(timeoutMs),
+      'ai.maxInputBytes': String(maxInputBytes), 'ai.enabled': enabled ? '1' : '0', 'ai.apiKey': apiKey
+    };
+    await db.transaction(async (tx) => {
+      for (const [key, value] of Object.entries(rows)) await tx.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?) ' +
+        'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)', [key, value, Date.now()]);
+    });
+    ok(res, { configured: Boolean(apiKey && model) && enabled }); return true;
   }
   throw new HttpError(404, '管理接口不存在');
 }
