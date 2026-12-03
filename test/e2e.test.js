@@ -481,6 +481,31 @@ test('admin UI, separate authentication, configuration and account administratio
   assert.equal((await call('/admin/api/overview', { headers })).status, 401);
 });
 
+test('dashboard data refresh requires a server-verified admin password and re-imports the schema', async () => {
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', fields: { password: testEnv.ADMIN_PASSWORD } })).status, 401);
+  const adminToken = (await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } })).body.data.token;
+  const headers = { 'X-Admin-Token': adminToken };
+  const before = (await call('/admin/api/overview', { headers })).body.data;
+  assert.equal((await call('/admin/api/data/refresh', { method: 'GET', headers })).status, 404);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD } })).status, 403);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: 'wrong-password', csrf: adminToken } })).status, 403);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: '', csrf: adminToken } })).status, 403);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: 'a'.repeat(1025), csrf: adminToken } })).status, 403);
+  const rejected = await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: 'wrong-password', csrf: adminToken } });
+  assert.equal(rejected.body.msg, '管理员密码错误，未执行数据表刷新');
+  const afterReject = (await call('/admin/api/overview', { headers })).body.data;
+  assert.deepEqual({ users: afterReject.users, backups: afterReject.backups, shares: afterReject.shares }, { users: before.users, backups: before.backups, shares: before.shares });
+  const refreshed = await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: adminToken } });
+  assert.equal(refreshed.status, 200);
+  assert.equal(refreshed.body.code, 1);
+  assert.equal(refreshed.body.data.tables, 12);
+  assert.equal(typeof refreshed.body.data.elapsedMs, 'number');
+  const afterRefresh = (await call('/admin/api/overview', { headers })).body.data;
+  assert.deepEqual({ users: afterRefresh.users, backups: afterRefresh.backups, shares: afterRefresh.shares }, { users: before.users, backups: before.backups, shares: before.shares });
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: adminToken } })).body.data.tables, 12);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: 'wrong' } })).status, 403);
+});
+
 test('default admin password is enforced until changed and invalidates other admin sessions', async () => {
   const databaseName = 'breeze_default_admin_' + process.pid + '_' + crypto.randomBytes(3).toString('hex');
   await createIsolatedDatabase(databaseName);

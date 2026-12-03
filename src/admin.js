@@ -1,7 +1,7 @@
 'use strict';
 
 const { hashPassword, verifyPassword, newToken } = require('./auth');
-const { tokenHash } = require('./db');
+const { tokenHash, importSchema } = require('./db');
 const { HttpError, text, readBody, ok } = require('./http');
 const { rebrand } = require('./brand');
 const { resolveAiSettings } = require('./integrations');
@@ -86,6 +86,30 @@ async function handleAdmin(req, res, db, url, env) {
     const form = await readBody(req, 16384); mutation(req, form);
     await db.run('DELETE FROM admin_sessions WHERE token_hash = ?', [tokenHash(req.headers['x-admin-token'])]);
     ok(res, null); return true;
+  }
+  if (route === '/admin/api/data/refresh' && req.method === 'POST') {
+    const form = await readBody(req, 16384); mutation(req, form);
+    // 与 /admin/api/password 同一套服务端密码校验：只比对 scrypt 哈希，任何响应与日志都不携带密码。
+    const password = typeof form.password === 'string' ? form.password : '';
+    if (password.length > 1024 || !verifyPassword(password, admin.password_hash)) {
+      console.error('[' + new Date().toISOString() + '] 管理员 ' + admin.name + ' 刷新数据表被拒绝：密码校验未通过');
+      throw new HttpError(403, '管理员密码错误，未执行数据表刷新');
+    }
+    const startedAt = Date.now();
+    // 与命令行初始化共用 importSchema，脚本只有 CREATE TABLE IF NOT EXISTS，不会清空或改写业务数据。
+    try {
+      await db.withLock('refresh-schema', async () => { await importSchema(env); });
+    } catch (error) {
+      // 失败时只回传可操作的提示，具体错误码留在服务端日志，避免把库结构细节透给前端。
+      console.error('[' + new Date().toISOString() + '] 管理员 ' + admin.name + ' 刷新数据表失败：' +
+        (error?.code || error?.name || 'Error') + '，耗时 ' + (Date.now() - startedAt) + 'ms');
+      throw new HttpError(500, '数据表刷新失败，请查看服务端日志后重试');
+    }
+    const tables = await db.get('SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE()');
+    const elapsedMs = Date.now() - startedAt;
+    console.log('[' + new Date().toISOString() + '] 管理员 ' + admin.name + ' 刷新数据表：已重新导入 ' +
+      (tables?.count || 0) + ' 张表，耗时 ' + elapsedMs + 'ms');
+    ok(res, { message: '数据表已重新导入', tables: tables?.count || 0, elapsedMs }); return true;
   }
   if (route === '/admin/api/overview' && req.method === 'GET') {
     const row = await db.get('SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM timetables) AS backups, ' +

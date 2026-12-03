@@ -27,6 +27,16 @@ function connectionOptions(env = process.env, includeDatabase = true) {
 
 function databaseOptions(env = process.env) { return connectionOptions(env); }
 
+/**
+ * 重新导入 sql/init.sql。脚本只包含 CREATE TABLE IF NOT EXISTS，重复执行不会清除或改写现有数据。
+ * init-db 初始化与后台「刷新数据」共用这一份实现。
+ */
+async function importSchema(env = process.env) {
+  const connection = await mysql.createConnection({ ...connectionOptions(env), multipleStatements: true });
+  try { await connection.query(fs.readFileSync(path.join(__dirname, '..', 'sql', 'init.sql'), 'utf8')); }
+  finally { await connection.end(); }
+}
+
 function isSupportedMysqlVersion(info) {
   if (!info || typeof info.version !== 'string' || typeof info.comment !== 'string') return false;
   return /^5\.7\.44(?:$|[-+])/.test(info.version) &&
@@ -81,11 +91,7 @@ async function createDatabase(env = process.env, options = {}) {
     if (!isSupportedMysqlVersion(version)) {
       throw new Error('数据库必须是 Oracle MySQL 5.7.44，当前为 ' + (version?.version || 'unknown') + ' (' + (version?.comment || 'unknown') + ')');
     }
-    if (options.initialize) {
-      const connection = await mysql.createConnection({ ...connectionOptions(env), multipleStatements: true });
-      try { await connection.query(fs.readFileSync(path.join(__dirname, '..', 'sql', 'init.sql'), 'utf8')); }
-      finally { await connection.end(); }
-    }
+    if (options.initialize) await importSchema(env);
     if (options.bootstrap !== false) {
       await db.withLock('bootstrap-admin', async (tx) => {
         if (await tx.get('SELECT id FROM admins LIMIT 1')) return;
@@ -101,4 +107,4 @@ async function createDatabase(env = process.env, options = {}) {
 }
 
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
-module.exports = { createDatabase, databaseOptions, connectionOptions, tokenHash, isSupportedMysqlVersion };
+module.exports = { createDatabase, databaseOptions, connectionOptions, importSchema, tokenHash, isSupportedMysqlVersion };
