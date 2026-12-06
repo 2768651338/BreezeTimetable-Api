@@ -23,14 +23,15 @@
                   <el-option label="螺丝帽 luosimao" value="luosimao" />
                   <el-option label="赛邮 submail" value="submail" />
                   <el-option label="阿里云短信 aliyun" value="aliyun" />
+                  <el-option label="uniCloud 云函数 unicloud" value="unicloud" />
                   <el-option label="自建接口 custom" value="custom" />
                 </el-select>
               </el-form-item>
             </el-col>
             <el-col :sm="12">
               <el-form-item>
-                <p class="form-label">接口地址<span>留空则用服务商默认地址，必须 https://</span></p>
-                <el-input v-model="sms.baseUrl" placeholder="https://sms-api.luosimao.com/v1/send.json" maxlength="2048" />
+                <p class="form-label">接口地址<span>切换服务商自动填入默认地址，可改，必须 https://</span></p>
+                <el-input v-model="sms.baseUrl" :placeholder="sms.provider === 'custom' ? '自建接口需自行填写' : '切换服务商时自动填入'" maxlength="2048" />
               </el-form-item>
             </el-col>
           </el-row>
@@ -53,7 +54,11 @@
               密钥<span>{{ state.sms.appSecretSet ? '已设置 ' + state.sms.appSecretMasked + '，留空表示保持不变' : '尚未设置' }}</span>
             </p>
             <el-input v-model="sms.appSecret" type="password" show-password autocomplete="off"
-              :placeholder="state.sms.appSecretSet ? '留空保持不变' : '请输入短信密钥'" maxlength="1024" />
+              :placeholder="state.sms.appSecretSet ? '留空保持不变' : (sms.provider === 'unicloud' ? '云函数的 SIGN_SECRET' : '请输入短信密钥')" maxlength="1024" />
+            <p v-if="sms.provider === 'unicloud'" class="form-hint">
+              uniCloud 走云函数 URL 化：接口地址填云函数 HTTPS 端点，模板 ID 填 DCloud 控制台的数字模板 ID，
+              密钥填云函数里的 SIGN_SECRET（不是 DCloud 的 smsKey）。签名规则为 HMAC-SHA256(密钥, 手机号+模板ID+时间戳)。
+            </p>
             <el-checkbox v-if="state.sms.appSecretSet" v-model="clear.sms" class="clear-key">清除已保存的密钥</el-checkbox>
           </el-form-item>
           <el-row :gutter="20">
@@ -65,7 +70,7 @@
             </el-col>
             <el-col :sm="12">
               <el-form-item>
-                <p class="form-label">模板 ID<span>阿里云必填</span></p>
+                <p class="form-label">模板 ID<span>阿里云、uniCloud 必填</span></p>
                 <el-input v-model="sms.templateId" maxlength="100" />
               </el-form-item>
             </el-col>
@@ -112,19 +117,30 @@
       <el-tab-pane label="本机号码登录" name="uniVerify">
         <el-form class="page-form" v-loading="loading" @submit.prevent="save('uniVerify')">
           <el-form-item>
-            <p class="form-label">校验接口地址<span>客户端把 token 交给这里换手机号，必须 https://</span></p>
-            <el-input v-model="uniVerify.verifyUrl" placeholder="https://api.example.com/univerify/verify" maxlength="2048" />
+            <p class="form-label">服务端协议<span>决定请求体与签名内容，选错会一直报签名校验失败</span></p>
+            <el-select v-model="uniVerify.protocol" placeholder="选择协议">
+              <el-option label="uniCloud 云函数 unicloud（推荐）" value="unicloud" />
+              <el-option label="自建网关 gateway" value="gateway" />
+            </el-select>
+            <p v-if="uniVerify.protocol === 'unicloud'" class="form-hint">
+              云函数协议只需接口地址与签名密钥：地址填 univerify-login 的 HTTPS 端点，密钥填云函数里的 SIGN_SECRET。
+              AppID / AppKey 由云函数内部固定，这里留空即可。
+            </p>
+          </el-form-item>
+          <el-form-item>
+            <p class="form-label">校验接口地址<span>切换协议自动填入默认地址，可改，必须 https://</span></p>
+            <el-input v-model="uniVerify.verifyUrl" :placeholder="uniVerify.protocol === 'gateway' ? '自建网关需自行填写' : '切换协议时自动填入'" maxlength="2048" />
           </el-form-item>
           <el-row :gutter="20">
             <el-col :sm="12">
               <el-form-item>
-                <p class="form-label">AppID</p>
+                <p class="form-label">AppID<span>{{ uniVerify.protocol === 'unicloud' ? '云函数协议无需填写' : '' }}</span></p>
                 <el-input v-model="uniVerify.appId" maxlength="200" autocomplete="off" />
               </el-form-item>
             </el-col>
             <el-col :sm="12">
               <el-form-item>
-                <p class="form-label">AppKey</p>
+                <p class="form-label">AppKey<span>{{ uniVerify.protocol === 'unicloud' ? '云函数协议无需填写' : '' }}</span></p>
                 <el-input v-model="uniVerify.appKey" maxlength="200" autocomplete="off" />
               </el-form-item>
             </el-col>
@@ -342,8 +358,8 @@ const usage = reactive({ total: 0, ok: 0, recent: 0 })
 /** 每个分段独立的空态，任何一段的保存/报错都不污染其它段。 */
 const state = reactive({
   ai: { configured: false, source: 'none', apiKeySet: false, apiKeyMasked: '' },
-  sms: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '' },
-  uniVerify: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '' },
+  sms: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '', providerUrls: {} },
+  uniVerify: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '', protocolUrls: {} },
   campus: { configured: false, source: 'none' },
   push: { configured: false, source: 'none', masterSecretSet: false, masterSecretMasked: '' },
   mail: { configured: false, source: 'none', passwordSet: false, passwordMasked: '' }
@@ -354,7 +370,7 @@ const testing = reactive({ sms: false, mail: false })
 const clear = reactive({ ai: false, sms: false, uniVerify: false, push: false, mail: false })
 const ai = reactive({ baseUrl: '', model: '', apiKey: '', timeoutSeconds: '60', maxInputBytes: '262144', enabled: true })
 const sms = reactive({ provider: 'luosimao', baseUrl: '', appId: '', appKey: '', appSecret: '', signName: '', templateId: '', templateParam: '', codeLength: '6', ttlMinutes: '5', resendSeconds: '60', timeoutSeconds: '15', enabled: true })
-const uniVerify = reactive({ verifyUrl: '', appId: '', appKey: '', appSecret: '', enabled: true })
+const uniVerify = reactive({ protocol: 'unicloud', verifyUrl: '', appId: '', appKey: '', appSecret: '', enabled: true })
 const campus = reactive({ baseUrl: '', enabled: true })
 const push = reactive({ appId: '', appKey: '', masterSecret: '', enabled: true })
 const mail = reactive({ provider: 'smtp', host: '', port: '465', secure: true, username: '', password: '', from: '', fromName: '晚风课表', baseUrl: '', codeLength: '6', ttlMinutes: '5', resendSeconds: '60', timeoutSeconds: '15', enabled: true })
@@ -368,10 +384,32 @@ const capabilities = computed(() => [
   { key: 'ai', label: 'AI 课表解析', on: state.ai.configured }
 ])
 
+/**
+ * 切换服务商/协议时自动带出默认地址。
+ * 只在「地址为空」或「地址仍是上一通道的默认值」时覆盖，用户自己填的地址不会被冲掉。
+ */
+function fillDefaultUrl(form, urlKey, urls, from, to) {
+  const current = String(form[urlKey] || '').trim()
+  const previousDefault = String(urls?.[from] || '').trim()
+  if (current && current !== previousDefault) return false
+  form[urlKey] = String(urls?.[to] || '')
+  return true
+}
+
+// 加载远端配置期间不联动，否则 watch 会抢在 fill() 赋值之前塞默认值。
+let filling = false
+watch(() => sms.provider, (to, from) => {
+  if (!filling) fillDefaultUrl(sms, 'baseUrl', state.sms.providerUrls, from, to)
+})
+watch(() => uniVerify.protocol, (to, from) => {
+  if (!filling) fillDefaultUrl(uniVerify, 'verifyUrl', state.uniVerify.protocolUrls, from, to)
+})
+
 const minutes = (ms) => String(Math.max(1, Math.round((Number(ms) || 300000) / 60000)))
 const seconds = (ms) => String(Math.max(3, Math.round((Number(ms) || 15000) / 1000)))
 
 function fill(data) {
+  filling = true
   Object.assign(state.ai, data.ai); Object.assign(state.sms, data.sms)
   Object.assign(state.uniVerify, data.uniVerify); Object.assign(state.campus, data.campus)
   Object.assign(state.push, data.push); Object.assign(state.mail, data.mail)
@@ -385,6 +423,7 @@ function fill(data) {
   sms.codeLength = String(data.sms.codeLength || 6); sms.ttlMinutes = minutes(data.sms.ttlMs)
   sms.resendSeconds = String(data.sms.resendSeconds || 60); sms.timeoutSeconds = seconds(data.sms.timeoutMs)
   sms.enabled = data.sms.enabled !== false
+  uniVerify.protocol = data.uniVerify.protocol === 'unicloud' ? 'unicloud' : 'gateway'
   uniVerify.verifyUrl = data.uniVerify.verifyUrl || ''; uniVerify.appId = data.uniVerify.appId || ''
   uniVerify.appKey = data.uniVerify.appKey || ''; uniVerify.enabled = data.uniVerify.enabled !== false
   campus.baseUrl = data.campus.baseUrl || ''; campus.enabled = data.campus.enabled !== false
@@ -396,6 +435,8 @@ function fill(data) {
   mail.codeLength = String(data.mail.codeLength || 6); mail.ttlMinutes = minutes(data.mail.ttlMs)
   mail.resendSeconds = String(data.mail.resendSeconds || 60); mail.timeoutSeconds = seconds(data.mail.timeoutMs)
   mail.enabled = data.mail.enabled !== false
+  // 等 watch 的回调都跑完再放开，避免同一 tick 内被覆盖。
+  nextTick(() => { filling = false })
 }
 
 async function reload() {
@@ -450,6 +491,7 @@ const payloads = {
     clear_appSecret: clear.sms ? '1' : '0'
   }),
   uniVerify: () => ({
+    protocol: uniVerify.protocol,
     verifyUrl: uniVerify.verifyUrl.trim(), appId: uniVerify.appId.trim(), appKey: uniVerify.appKey.trim(),
     appSecret: uniVerify.appSecret.trim(), enabled: uniVerify.enabled ? '1' : '0',
     clear_appSecret: clear.uniVerify ? '1' : '0'
@@ -518,6 +560,7 @@ async function testMail() {
 .status-chip.off { background: rgba(144, 147, 153, .16); color: #909399; }
 .status-hint { font-size: 13px; color: #909399; }
 .clear-key { margin-top: 8px; }
+.form-hint { margin: 6px 0 0; font-size: 12px; line-height: 1.6; color: #909399; }
 .form-error { margin-bottom: 14px; }
 .form-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .test-input { width: 220px; }

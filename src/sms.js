@@ -11,7 +11,7 @@ const { tokenHash } = require('./db');
  * 「库内配置优先、环境变量回退」的结果归一成一个对象，业务代码不感知厂商。
  * 生产环境强制 HTTPS：验证码明文要经过第三方，走 HTTP 等于把码公开。
  */
-const SMS_PROVIDERS = ['luosimao', 'submail', 'aliyun', 'custom'];
+const SMS_PROVIDERS = ['luosimao', 'submail', 'aliyun', 'unicloud', 'custom'];
 
 const SMS_DEFAULTS = {
   provider: 'luosimao',
@@ -26,7 +26,10 @@ const SMS_DEFAULTS = {
 const SMS_PROVIDER_URLS = {
   luosimao: 'https://sms-api.luosimao.com/v1/send.json',
   submail: 'https://api-v4.mysubmail.com/sms/message/send.json',
-  aliyun: 'https://dysmsapi.aliyuncs.com/'
+  aliyun: 'https://dysmsapi.aliyuncs.com/',
+  // 云枢课表当前使用的云函数 URL 化地址。换服务空间时改这里，或在后台直接覆盖。
+  unicloud: 'https://env-00jy6kcwiey0.dev-hz.cloudbasefunction.cn/yunshu-sms',
+  custom: ''
 };
 
 /** 只为公开接口白名单过滤与管理后台使用：这些键绝不能出现在 /system/app。 */
@@ -74,6 +77,17 @@ function aliyunUrl(settings, phone, code) {
   return `${(settings.baseUrl || SMS_PROVIDER_URLS.aliyun).replace(/\?$/, '')}?Signature=${percentEncode(signature)}&${canonical}`;
 }
 
+/**
+ * uniCloud 短信云函数签名。
+ *
+ * 线上 yunshu-sms 云函数把校验放在 body 里：sign = hex( HMAC-SHA256(secret, phone + templateId + timestamp) )，
+ * secret 是云函数常量 SIGN_SECRET，与 DCloud 的 smsKey/smsSecret 无关 —— 后者由云函数所在服务空间身份鉴权。
+ * 三段直接拼接，无分隔符也不做 URL 编码，改任何一处都会导致云函数返回 40001 签名校验失败。
+ */
+function uniCloudSign(secret, phone, templateId, timestamp) {
+  return crypto.createHmac('sha256', secret).update(`${phone}${templateId}${timestamp}`, 'utf8').digest('hex');
+}
+
 /** 每种服务商的请求描述：{ url, options }，超时统一由 fetch 的 AbortSignal 控制。 */
 function buildSmsRequest(settings, phone, code) {
   const timeout = settings.timeoutMs;
@@ -93,6 +107,26 @@ function buildSmsRequest(settings, phone, code) {
           content: fillTemplate(settings.templateParam || '【晚风课表】验证码 {code}，{minutes} 分钟内有效。', code, settings),
           signature: crypto.createHash('md5').update(settings.appId + settings.appSecret).digest('hex'),
           sign_type: 'md5'
+        })
+      }
+    };
+  }
+  if (settings.provider === 'unicloud') {
+    // uniCloud 云函数 URL 化：JSON body 携带 timestamp/sign，模板变量放 data.code。
+    // 云函数成功返回 {code:0}，业务失败也回 200，所以真正的失败判定在 sendSmsCode 里解析 body。
+    const bare = phone.replace(/^\+86/, '');
+    const timestamp = String(Date.now());
+    return {
+      url: settings.baseUrl,
+      options: {
+        method: 'POST', signal: signal(),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: bare,
+          templateId: settings.templateId,
+          data: { code },
+          timestamp,
+          sign: uniCloudSign(settings.appSecret, bare, settings.templateId || '', timestamp)
         })
       }
     };
@@ -176,6 +210,8 @@ async function resolveSmsSettings(env = process.env, db = null) {
     aliyun: () => settings.appKey && settings.appSecret && settings.signName && settings.templateId,
     submail: () => settings.appId && settings.appSecret && settings.templateParam,
     luosimao: () => settings.appSecret,
+    // 密钥是云函数的 SIGN_SECRET，模板 ID 必须与 DCloud 控制台一致，地址是云函数 URL 化后的 HTTPS 端点。
+    unicloud: () => settings.baseUrl && settings.appSecret && settings.templateId,
     custom: () => settings.baseUrl
   };
   settings.configured = Boolean(settings.enabled && required[settings.provider]?.());
@@ -217,6 +253,15 @@ async function sendSmsCode(db, phone, settings) {
   const content = await response.text();
   if (content.length > 1_000_000) throw new HttpError(502, '短信服务响应过大');
   if (!response.ok) throw new HttpError(502, '短信服务请求失败');
+  // uniCloud 云函数把业务失败放在 200 响应体里（签名错、模板不匹配等），
+  // 不解析就等于「接口调通了但用户收不到码」，还会白占一次重发窗口。
+  if (settings.provider === 'unicloud') {
+    let body = null;
+    try { body = JSON.parse(content); } catch { throw new HttpError(502, '短信云函数响应格式无效'); }
+    if (!body || Number(body.code) !== 0) {
+      throw new HttpError(502, typeof body?.msg === 'string' && body.msg ? `短信发送失败：${body.msg}` : '短信发送失败');
+    }
+  }
   await db.run('INSERT INTO sms_codes(phone, code_hash, expires_at, attempts, last_sent_at) VALUES(?, ?, ?, 0, ?) ' +
     'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at)',
   [phone, tokenHash(code), now + settings.ttlMs, now]);

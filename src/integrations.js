@@ -109,18 +109,35 @@ function picker(saved, env) {
 /**
  * 一键登录（本机号码）配置。客户端是否显示入口由后台开关决定，
  * SDK 是否打进安装包是另一件事，由客户端自己判断。
+ *
+ * 两种服务端协议：
+ * - gateway（默认，旧）：自建网关，body 带 appId/appKey，sign = HMAC(secret, appId\nappKey\ntimestamp\nopenid)
+ * - unicloud：DCloud 云函数 URL 化，body 不带 appId/appKey，
+ *   sign = HMAC(secret, access_token + openid + timestamp + (appid ? ':' + appid : ''))
+ *   云函数版本差异：线上旧版只认三段签名（不追加 appid），所以保持默认不传 appid 最稳。
  */
+const UNIVERIFY_PROTOCOL_URLS = {
+  // 云枢课表当前使用的云函数 URL 化地址。换服务空间时改这里，或在后台直接覆盖。
+  unicloud: 'https://env-00jy6kcwiey0.dev-hz.cloudbasefunction.cn/univerify-login',
+  // 自建网关没有通用地址，只能由使用者填写。
+  gateway: ''
+};
 async function resolveUniVerifySettings(env = process.env, db = null) {
   const saved = await savedSettings(db, 'univerify.');
   const pick = picker(saved, env);
+  const protocol = pick('univerify.protocol', 'UNIVERIFY_PROTOCOL');
   const settings = {
-    verifyUrl: pick('univerify.verifyUrl', 'UNIVERIFY_VERIFY_URL'),
+    protocol: protocol === 'unicloud' ? 'unicloud' : 'gateway',
+    verifyUrl: pick('univerify.verifyUrl', 'UNIVERIFY_VERIFY_URL') || UNIVERIFY_PROTOCOL_URLS[protocol === 'unicloud' ? 'unicloud' : 'gateway'],
     appId: pick('univerify.appId', 'UNIVERIFY_APP_ID'),
     appKey: pick('univerify.appKey', 'UNIVERIFY_APP_KEY'),
     appSecret: pick('univerify.appSecret', 'UNIVERIFY_APP_SECRET'),
     enabled: String(saved['univerify.enabled'] || '1').trim() !== '0'
   };
-  settings.configured = Boolean(settings.enabled && settings.verifyUrl && settings.appId && settings.appKey && settings.appSecret);
+  // 云函数协议不需要 appId/appKey（appid 由云函数内部固定），只要地址和签名密钥。
+  settings.configured = settings.protocol === 'unicloud'
+    ? Boolean(settings.enabled && settings.verifyUrl && settings.appSecret)
+    : Boolean(settings.enabled && settings.verifyUrl && settings.appId && settings.appKey && settings.appSecret);
   settings.source = saved['univerify.appSecret'] || saved['univerify.verifyUrl'] ? 'database'
     : (env.UNIVERIFY_APP_SECRET || env.UNIVERIFY_VERIFY_URL ? 'environment' : 'none');
   return settings;
@@ -158,11 +175,27 @@ async function resolvePushSettings(env = process.env, db = null) {
 async function verifyUniVerify(form, env, db = null) {
   const settings = await resolveUniVerifySettings(env, db);
   const { verifyUrl: url, appId: id, appKey: key, appSecret: secret } = settings;
-  if (!settings.configured || !url || !id || !key || !secret) throw new HttpError(503, '本机号码登录尚未配置');
+  if (!settings.configured || !url || !secret) throw new HttpError(503, '本机号码登录尚未配置');
   const timestamp = String(Date.now());
-  const sign = crypto.createHmac('sha256', secret).update(`${id}\n${key}\n${timestamp}\n${form.openid}`).digest('hex');
+  let payload;
+  if (settings.protocol === 'unicloud') {
+    // 云函数协议：只送 token/openid/时间戳/签名。appid 不带——线上旧版云函数见到 appid
+    // 会按「追加 :appid」校验签名与本实现不符，且其内部 APPID 常量已指向本应用。
+    // access_token 在 URL 化传参中保持下划线原样（云函数解构的就是这个名字）。
+    const sign = crypto.createHmac('sha256', secret)
+      .update(`${form.access_token}${form.openid}${timestamp}`).digest('hex');
+    payload = { access_token: form.access_token, openid: form.openid, timestamp, sign };
+  } else {
+    if (!id || !key) throw new HttpError(503, '本机号码登录尚未配置');
+    const sign = crypto.createHmac('sha256', secret).update(`${id}\n${key}\n${timestamp}\n${form.openid}`).digest('hex');
+    payload = { appId: id, appKey: key, timestamp, sign, accessToken: form.access_token, openId: form.openid };
+  }
   const data = await request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ appId: id, appKey: key, timestamp, sign, accessToken: form.access_token, openId: form.openid }) });
+    body: JSON.stringify(payload) });
+  // 云函数业务失败也回 HTTP 200，错误码在 body 里，必须显式判断。
+  if (data && data.code !== undefined && Number(data.code) !== 0) {
+    throw new HttpError(502, typeof data.msg === 'string' && data.msg ? `一键登录失败：${data.msg}` : '一键登录失败');
+  }
   const phone = data.phone || data.phoneNumber || data.data?.phone || data.data?.phoneNumber;
   if (typeof phone !== 'string' || !/^1[3-9]\d{9}$/.test(phone.replace(/^\+86/, ''))) throw new HttpError(502, '运营商未返回有效手机号');
   return `+86${phone.replace(/^\+86/, '')}`;
@@ -170,6 +203,7 @@ async function verifyUniVerify(form, env, db = null) {
 
 module.exports = {
   request, sendSms, aiSuggest, verifyUniVerify,
+  UNIVERIFY_PROTOCOL_URLS,
   AI_SETTING_KEYS, AI_DEFAULT_MAX_INPUT_BYTES, isAiSettingKey, resolveAiSettings,
   isSmsSettingKey, resolveSmsSettings, resolveMailSettings, isMailSettingKey,
   isIntegrationSettingKey, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings

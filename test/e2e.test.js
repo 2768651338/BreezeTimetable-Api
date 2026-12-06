@@ -357,6 +357,52 @@ test('AI credentials are masked in admin responses and excluded from the public 
   }
 });
 
+/**
+ * 回归：后台五个非 AI 分段保存后必须回 JSON。
+ *
+ * 曾经五个分支都是「存完就 return true」，App 层看到 true 直接 return，
+ * 只能发出 200 + 空 body；前端 response.json() 解析空串抛
+ * Unexpected end of JSON input，用户看到的就是这句报错。
+ * 这里逐个分段断言响应能被解析且 code === 1，避免再退化成裸 200。
+ */
+test('every non-AI settings section answers with parseable JSON', async () => {
+  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: process.env.TEST_ADMIN_PASSWORD || 'migration-test-admin-password-2026' } });
+  const adminToken = adminLogin.body.data.token;
+  const headers = { 'X-Admin-Token': adminToken };
+  const save = async (fields) => call('/admin/api/integrations', { method: 'POST', headers, fields: { ...fields, csrf: adminToken } });
+  const saved = await Promise.all([
+    save({ section: 'sms', provider: 'unicloud', baseUrl: 'https://example.invalid/yunshu-sms', appId: 'regression-app',
+      appKey: 'regression-key', appSecret: 'regression-secret',
+      signName: '测试签名', templateId: '38827', templateParam: '{"code":"{code}"}', codeLength: '6', ttlMs: '300000',
+      resendSeconds: '60', timeoutMs: '15000', enabled: '1' }),
+    save({ section: 'uniVerify', protocol: 'unicloud', verifyUrl: 'https://example.invalid/univerify-login',
+      appSecret: 'regression-secret', appId: '', appKey: '', enabled: '1' }),
+    save({ section: 'campus', baseUrl: 'https://example.invalid/campus', enabled: '1' }),
+    save({ section: 'push', appId: 'push-app', appKey: 'push-key', masterSecret: 'regression-secret', enabled: '1' }),
+    save({ section: 'mail', provider: 'smtp', host: 'smtp.example.invalid', port: '465', username: 'robot@example.invalid',
+      password: 'regression-secret', from: 'robot@example.invalid', fromName: '回归测试', baseUrl: 'https://example.invalid/',
+      codeLength: '6', ttlMs: '600000', resendSeconds: '60', timeoutMs: '15000', secure: '1', enabled: '1' })
+  ]);
+  // call() 内部就是 response.json()，空 body 会在这里抛错而不是走到断言。
+  for (const [index, response] of saved.entries()) {
+    assert.equal(response.status, 200, `第 ${index + 1} 个分段应返回 200，实际 ${response.status}：${response.body.msg || ''}`);
+    assert.equal(response.body.code, 1, `第 ${index + 1} 个分段应返回业务成功：${response.body.msg || ''}`);
+    assert.equal(response.body.data.saved, true, `第 ${index + 1} 个分段应确认已保存`);
+  }
+  assert.deepEqual(saved.map((item) => item.body.data.section), ['sms', 'uniVerify', 'campus', 'push', 'mail']);
+
+  // 落库后再读回，确认写入真的发生而不是只回了个成功。
+  const readBack = await call('/admin/api/integrations', { headers });
+  assert.equal(readBack.status, 200);
+  assert.equal(readBack.body.data.sms.provider, 'unicloud');
+  assert.equal(readBack.body.data.uniVerify.protocol, 'unicloud');
+  assert.equal(readBack.body.data.mail.host, 'smtp.example.invalid');
+  assert.equal(readBack.body.data.push.appId, 'push-app');
+
+  await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'sms.%' OR setting_key LIKE 'univerify.%' " +
+    "OR setting_key LIKE 'campus.%' OR setting_key LIKE 'push.%' OR setting_key LIKE 'mail.%'");
+});
+
 test('real MySQL identity resolution: independent accounts, repeat login, binding conflicts and concurrency', async () => {
   // This exercises actual SQL transactions, not third-party authorization. These are isolated test identities.
   const issuer = 'https://campus-identity-integration.invalid/';
@@ -482,6 +528,12 @@ test('admin UI, separate authentication, configuration and account administratio
 });
 
 test('dashboard data refresh requires a server-verified admin password and re-imports the schema', async () => {
+  // 表数从 init.sql 推导，不再写死：写死会在 init.sql 增表后静默过期，
+  // 让一条本该保护 schema 的断言变成假失败（8404e70 增两张邮件表后即如此）。
+  // 必须锚定行首，init.sql 里有一行注释也提到了 CREATE TABLE，只按子串会多算一张。
+  const schemaTables = (fs.readFileSync(path.join(__dirname, '..', 'sql', 'init.sql'), 'utf8')
+    .match(/^CREATE TABLE IF NOT EXISTS/gm) || []).length;
+  assert.ok(schemaTables > 0, 'init.sql 应至少包含一张表');
   assert.equal((await call('/admin/api/data/refresh', { method: 'POST', fields: { password: testEnv.ADMIN_PASSWORD } })).status, 401);
   const adminToken = (await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } })).body.data.token;
   const headers = { 'X-Admin-Token': adminToken };
@@ -498,11 +550,11 @@ test('dashboard data refresh requires a server-verified admin password and re-im
   const refreshed = await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: adminToken } });
   assert.equal(refreshed.status, 200);
   assert.equal(refreshed.body.code, 1);
-  assert.equal(refreshed.body.data.tables, 12);
+  assert.equal(refreshed.body.data.tables, schemaTables);
   assert.equal(typeof refreshed.body.data.elapsedMs, 'number');
   const afterRefresh = (await call('/admin/api/overview', { headers })).body.data;
   assert.deepEqual({ users: afterRefresh.users, backups: afterRefresh.backups, shares: afterRefresh.shares }, { users: before.users, backups: before.backups, shares: before.shares });
-  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: adminToken } })).body.data.tables, 12);
+  assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: adminToken } })).body.data.tables, schemaTables);
   assert.equal((await call('/admin/api/data/refresh', { method: 'POST', headers, fields: { password: testEnv.ADMIN_PASSWORD, csrf: 'wrong' } })).status, 403);
 });
 

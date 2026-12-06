@@ -4,6 +4,7 @@
 // 真实发信与验证码落库由 test/e2e.test.js 在 5.7.44 实例上跑。
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const {
   SMS_PROVIDERS,
   SMS_PROVIDER_URLS,
@@ -187,6 +188,59 @@ test('各厂商请求形态', () => {
   assert.ok(custom.options.body.includes('phone=13800138000'));
 });
 
+test('uniCloud 云函数请求体与签名规则', () => {
+  // 线上 yunshu-sms 的契约：JSON body + body 内 timestamp/sign，
+  // sign = hex(HMAC-SHA256(secret, phone + templateId + timestamp))，不 encode、不加分隔符。
+  const settings = {
+    ...SMS_DEFAULTS, provider: 'unicloud',
+    baseUrl: 'https://example.com/yunshu-sms', templateId: '38827', appSecret: 'cloud-secret'
+  };
+  const built = buildSmsRequest(settings, '+8613800138000', '246810');
+  assert.equal(built.options.method, 'POST');
+  assert.equal(built.options.headers['Content-Type'], 'application/json');
+
+  const body = JSON.parse(built.options.body);
+  assert.equal(body.phone, '13800138000', '国际区号在提交前去掉');
+  assert.equal(body.templateId, '38827');
+  assert.deepEqual(body.data, { code: '246810' }, '模板变量固定放在 data.code');
+  assert.match(body.timestamp, /^\d{13}$/);
+  assert.match(body.sign, /^[0-9a-f]{64}$/);
+
+  const expected = crypto.createHmac('sha256', settings.appSecret)
+    .update(body.phone + body.templateId + body.timestamp, 'utf8').digest('hex');
+  assert.equal(body.sign, expected);
+});
+
+test('每个通道都带默认地址，只有自建接口留空', async () => {
+  // 选完服务商不该还要手填地址：默认地址随通道带出，custom 才必须自己填。
+  for (const provider of SMS_PROVIDERS) {
+    const settings = await resolveSmsSettings({}, fakeDb([row('sms.provider', provider)]));
+    if (provider === 'custom') {
+      assert.equal(settings.baseUrl, '', 'custom 没有通用地址，应由使用者填写');
+      assert.equal(settings.configured, false, 'custom 缺地址时不算已配置');
+    } else {
+      assert.ok(settings.baseUrl.startsWith('https://'), `${provider} 应带出 https 默认地址，实际「${settings.baseUrl}」`);
+      assert.equal(settings.baseUrl, SMS_PROVIDER_URLS[provider], `${provider} 的默认地址应与地址表一致`);
+    }
+  }
+});
+
+test('uniCloud 必填项：地址、密钥、模板 ID 缺一不可', async () => {
+  const complete = { 'sms.provider': 'unicloud', 'sms.baseUrl': 'https://example.com/sms',
+    'sms.appSecret': 's', 'sms.templateId': '38827' };
+  const db = { all: async () => Object.entries(complete).map(([setting_key, value]) => ({ setting_key, value })) };
+  assert.equal((await resolveSmsSettings({}, db)).configured, true);
+
+  // AppID / AppKey 在云函数通道里没有意义，缺了也不能判为未配置。
+  // 地址有默认值兜底，删掉库内那条仍算已配置，所以只验证密钥与模板 ID 两项。
+  for (const missing of ['sms.appSecret', 'sms.templateId']) {
+    const partial = { ...complete };
+    delete partial[missing];
+    const partialDb = { all: async () => Object.entries(partial).map(([setting_key, value]) => ({ setting_key, value })) };
+    assert.equal((await resolveSmsSettings({}, partialDb)).configured, false, `缺 ${missing} 时不应算已配置`);
+  }
+});
+
 test('邮件地址校验只接受常规写法', () => {
   assert.equal(mailAddress('User@Example.COM'), 'user@example.com');
   assert.equal(mailAddress('  a.b+tag@sub.example.co  '), 'a.b+tag@sub.example.co');
@@ -239,10 +293,93 @@ test('SMTP 报文结构完整', () => {
 });
 
 test('厂商白名单与默认值稳定', () => {
-  assert.deepEqual(SMS_PROVIDERS, ['luosimao', 'submail', 'aliyun', 'custom']);
+  assert.deepEqual(SMS_PROVIDERS, ['luosimao', 'submail', 'aliyun', 'unicloud', 'custom']);
   assert.deepEqual(MAIL_PROVIDERS, ['smtp', 'custom']);
   assert.equal(SMS_DEFAULTS.codeLength, 6);
   assert.equal(SMS_DEFAULTS.resendSeconds, 60);
   assert.equal(MAIL_DEFAULTS.port, 465);
   assert.equal(MAIL_DEFAULTS.secure, true);
+});
+
+// 一键登录的两种服务端协议：先把 fetch 换成假的，再断言真实发出的报文。
+async function withStubbedFetch(responseBody, fn) {
+  const captured = [];
+  const original = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    captured.push({ url, method: options.method, headers: options.headers || {}, body: options.body });
+    return { ok: true, status: 200, text: async () => JSON.stringify(responseBody) };
+  };
+  try {
+    return await fn().then((value) => ({ value, captured }));
+  } finally {
+    global.fetch = original;
+  }
+}
+
+// integrations.js 的 savedSettings 用参数化 LIKE ?，与 sms.js 的内联前缀不同，需要单独的 stub。
+const uniRows = (entries) => ({
+  async all(sql, params = []) {
+    const prefix = String(params[0] || '').replace(/%$/, '');
+    return Object.entries(entries)
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([key, value]) => row(key, value));
+  }
+});
+
+test('一键登录：网关协议保留 appId/appKey 与四段签名', async () => {
+  const { verifyUniVerify } = require('../src/integrations');
+  const db = uniRows({
+    'univerify.protocol': 'gateway', 'univerify.verifyUrl': 'https://gw.example.com/verify',
+    'univerify.appId': 'app-1', 'univerify.appKey': 'key-1', 'univerify.appSecret': 'sec-1'
+  });
+  const { value, captured } = await withStubbedFetch({ phone: '13800138000' },
+    () => verifyUniVerify({ access_token: 'at', openid: 'oid' }, {}, db));
+
+  assert.equal(value, '+8613800138000');
+  // request() 会把地址规范化成 URL 对象，比较字符串形态即可。
+  assert.equal(String(captured[0].url), 'https://gw.example.com/verify');
+  const body = JSON.parse(captured[0].body);
+  assert.equal(body.appId, 'app-1');
+  assert.equal(body.appKey, 'key-1');
+  assert.equal(body.accessToken, 'at');
+  assert.equal(body.openId, 'oid');
+  const expected = crypto.createHmac('sha256', 'sec-1')
+    .update(`app-1\nkey-1\n${body.timestamp}\noid`).digest('hex');
+  assert.equal(body.sign, expected);
+});
+
+test('一键登录：云函数协议只送 token/openid 与三段签名', async () => {
+  const { verifyUniVerify } = require('../src/integrations');
+  const db = uniRows({
+    'univerify.protocol': 'unicloud', 'univerify.verifyUrl': 'https://fn.example.com/univerify-login',
+    'univerify.appSecret': 'cloud-secret'
+  });
+  const { value, captured } = await withStubbedFetch({ code: 0, msg: 'success', phoneNumber: '13800138000' },
+    () => verifyUniVerify({ access_token: 'at', openid: 'oid' }, {}, db));
+
+  assert.equal(value, '+8613800138000');
+  const body = JSON.parse(captured[0].body);
+  // 云函数解构的就是下划线原名，驼峰会拿不到值。
+  assert.equal(body.access_token, 'at');
+  assert.equal(body.openid, 'oid');
+  // 线上旧版只认三段签名，带 appid 会变成四段而校验失败。
+  assert.equal(body.appid, undefined);
+  assert.equal(body.appId, undefined);
+  assert.equal(body.appKey, undefined);
+  const expected = crypto.createHmac('sha256', 'cloud-secret')
+    .update(`atoid${body.timestamp}`).digest('hex');
+  assert.equal(body.sign, expected);
+});
+
+test('一键登录：云函数返回 code 非 0 时按失败处理', async () => {
+  const { verifyUniVerify } = require('../src/integrations');
+  const db = uniRows({
+    'univerify.protocol': 'unicloud',
+    'univerify.verifyUrl': 'https://fn.example.com/univerify-login', 'univerify.appSecret': 'cloud-secret'
+  });
+  await assert.rejects(
+    () => withStubbedFetch({ code: 40005, msg: '签名校验失败' },
+      () => verifyUniVerify({ access_token: 'at', openid: 'oid' }, {}, db)),
+    /签名校验失败/
+  );
 });

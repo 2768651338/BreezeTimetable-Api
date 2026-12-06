@@ -4,8 +4,8 @@ const { hashPassword, verifyPassword, newToken } = require('./auth');
 const { tokenHash, importSchema } = require('./db');
 const { HttpError, text, readBody, ok } = require('./http');
 const { rebrand } = require('./brand');
-const { resolveAiSettings, resolveSmsSettings, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings, resolveMailSettings } = require('./integrations');
-const { SMS_PROVIDERS, sendSmsCode } = require('./sms');
+const { resolveAiSettings, resolveSmsSettings, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings, resolveMailSettings, UNIVERIFY_PROTOCOL_URLS } = require('./integrations');
+const { SMS_PROVIDERS, SMS_PROVIDER_URLS, sendSmsCode } = require('./sms');
 const { MAIL_PROVIDERS, mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
 
 /** 密钥只展示首尾少量字符，任何响应都不回显明文。 */
@@ -232,10 +232,15 @@ async function handleAdmin(req, res, db, url, env) {
         appId: sms.appId, appKey: sms.appKey, signName: sms.signName, templateId: sms.templateId,
         templateParam: sms.templateParam, codeLength: sms.codeLength, ttlMs: sms.ttlMs,
         resendSeconds: sms.resendSeconds, timeoutMs: sms.timeoutMs, enabled: sms.enabled,
-        appSecretSet: Boolean(sms.appSecret), appSecretMasked: sms.appSecret ? maskSecret(sms.appSecret) : ''
+        appSecretSet: Boolean(sms.appSecret), appSecretMasked: sms.appSecret ? maskSecret(sms.appSecret) : '',
+        // 切换服务商时前端用它自动填地址；custom 为空，仍需手填。
+        providerUrls: SMS_PROVIDER_URLS
       },
       uniVerify: {
-        configured: univerify.configured, source: univerify.source, verifyUrl: univerify.verifyUrl,
+        configured: univerify.configured, source: univerify.source, protocol: univerify.protocol,
+        verifyUrl: univerify.verifyUrl,
+        // 同上：切换协议时自动填地址，gateway 为空。
+        protocolUrls: UNIVERIFY_PROTOCOL_URLS,
         appId: univerify.appId, appKey: univerify.appKey, enabled: univerify.enabled,
         appSecretSet: Boolean(univerify.appSecret),
         appSecretMasked: univerify.appSecret ? maskSecret(univerify.appSecret) : ''
@@ -260,11 +265,17 @@ async function handleAdmin(req, res, db, url, env) {
     const form = await readBody(req, 8192); mutation(req, form);
     // 分段保存：form.section 为空时按老客户端的 AI 表单处理，保持接口向后兼容。
     const section = text(form.section || 'ai', 32, '配置分段') || 'ai';
-    if (section === 'sms') { await saveSmsSettings(db, env, form); return true; }
-    if (section === 'uniVerify') { await saveUniVerifySettings(db, env, form); return true; }
-    if (section === 'campus') { await saveCampusSettings(db, env, form); return true; }
-    if (section === 'push') { await savePushSettings(db, env, form); return true; }
-    if (section === 'mail') { await saveMailSettings(db, env, form); return true; }
+    // 非 AI 分段共用「保存 → 确认」一条路径。此前每个分支存完就 return true 却没写响应，
+    // Node 发出 200 + 空 body，前端 response.json() 解析空串直接抛 Unexpected end of JSON input。
+    // 用映射而不是五个 if，新增分段不可能再漏掉响应。
+    const savers = {
+      sms: saveSmsSettings, uniVerify: saveUniVerifySettings, campus: saveCampusSettings,
+      push: savePushSettings, mail: saveMailSettings
+    };
+    if (Object.hasOwn(savers, section)) {
+      await savers[section](db, env, form);
+      ok(res, { section, saved: true }); return true;
+    }
     if (section !== 'ai') throw new HttpError(400, '配置分段无效');
     const current = await resolveAiSettings(env, db);
     const baseUrl = text(form.baseUrl, 2048, 'AI 服务地址');
@@ -387,7 +398,9 @@ async function saveSmsSettings(db, env, form) {
 async function saveUniVerifySettings(db, env, form) {
   const current = await resolveUniVerifySettings(env, db);
   const verifyUrl = httpsOnly(text(form.verifyUrl, 2048, '一键登录地址'), '一键登录地址');
+  const protocol = text(form.protocol, 32, '一键登录协议') === 'unicloud' ? 'unicloud' : 'gateway';
   await persistSettings(db, {
+    'univerify.protocol': protocol,
     'univerify.verifyUrl': verifyUrl,
     'univerify.appId': text(form.appId, 200, '一键登录 AppID'),
     'univerify.appKey': text(form.appKey, 200, '一键登录 AppKey'),
