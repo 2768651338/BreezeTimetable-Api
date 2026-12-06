@@ -80,3 +80,21 @@ CREATE TABLE IF NOT EXISTS edu_ai_log (
   duration_ms INT UNSIGNED NOT NULL, PRIMARY KEY (id),
   KEY edu_ai_log_uid_time (uid, created_at), KEY edu_ai_log_time (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+-- 账号可选绑定的邮箱。独立成表而不是给 users 加列：users 已是
+-- CREATE TABLE IF NOT EXISTS，给存量库补列不会生效，而 MySQL 5.7 没有
+-- ADD COLUMN IF NOT EXISTS；新表靠重跑本文件就能建好，对存量数据零影响。
+CREATE TABLE IF NOT EXISTS user_emails (
+  uid INT UNSIGNED NOT NULL,
+  email VARCHAR(320) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  verified TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  created_at BIGINT UNSIGNED NOT NULL, updated_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (uid), UNIQUE KEY user_emails_email (email),
+  CONSTRAINT user_emails_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS email_codes (
+  email VARCHAR(320) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  code_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  expires_at BIGINT UNSIGNED NOT NULL, attempts INT UNSIGNED NOT NULL DEFAULT 0,
+  last_sent_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (email), KEY email_codes_expiry (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;

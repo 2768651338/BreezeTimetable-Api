@@ -2,6 +2,8 @@
 
 const crypto = require('node:crypto');
 const { HttpError } = require('./http');
+const { isSmsSettingKey, resolveSmsSettings, sendSmsCode } = require('./sms');
+const { isMailSettingKey, resolveMailSettings } = require('./mail');
 
 async function request(url, options = {}, timeout = 15000) {
   const parsed = new URL(url);
@@ -13,12 +15,15 @@ async function request(url, options = {}, timeout = 15000) {
   try { return JSON.parse(content); } catch { throw new HttpError(502, '第三方响应格式无效'); }
 }
 
-async function sendSms(db, phone) {
-  const row = await db.get('SELECT last_sent_at FROM sms_codes WHERE phone = ?', [phone]);
-  const now = Date.now();
-  if (row && now - row.last_sent_at < 60_000) throw new HttpError(429, '发送过于频繁，请稍后再试');
-  // SMS must be supplied by an independently configured provider; there is no development bypass.
-  throw new HttpError(503, '短信服务尚未配置，请使用账号密码登录');
+/**
+ * 发送短信验证码。
+ *
+ * 短信是第三方付费能力，没有任何开发绕过：后台没配好就是 503，
+ * 既有的「请使用账号密码登录」文案保持不变，客户端与测试都依赖它。
+ */
+async function sendSms(db, phone, env = process.env) {
+  const settings = await resolveSmsSettings(env, db);
+  return sendSmsCode(db, phone, settings);
 }
 
 const AI_SETTING_KEYS = ['ai.baseUrl', 'ai.apiKey', 'ai.model', 'ai.timeoutMs', 'ai.maxInputBytes', 'ai.enabled'];
@@ -79,9 +84,81 @@ async function aiSuggest(context, env, db = null) {
   return content;
 }
 
-async function verifyUniVerify(form, env) {
-  const { UNIVERIFY_VERIFY_URL: url, UNIVERIFY_APP_ID: id, UNIVERIFY_APP_KEY: key, UNIVERIFY_APP_SECRET: secret } = env;
-  if (!url || !id || !key || !secret) throw new HttpError(503, '本机号码登录尚未配置');
+/** 只读第三方集成配置键，供公开接口白名单过滤使用。 */
+const INTEGRATION_PREFIXES = ['ai.', 'sms.', 'univerify.', 'campus.', 'push.', 'mail.'];
+
+function isIntegrationSettingKey(key) {
+  return typeof key === 'string' && INTEGRATION_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+async function savedSettings(db, prefix) {
+  if (!db) return {};
+  const rows = await db.all('SELECT setting_key, value FROM app_settings WHERE setting_key LIKE ?', [prefix + '%']);
+  return Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+}
+
+function picker(saved, env) {
+  return (dbKey, envKey) => {
+    const dbValue = saved[dbKey];
+    if (typeof dbValue === 'string' && dbValue.trim()) return dbValue.trim();
+    const envValue = env[envKey];
+    return typeof envValue === 'string' && envValue.trim() ? envValue.trim() : '';
+  };
+}
+
+/**
+ * 一键登录（本机号码）配置。客户端是否显示入口由后台开关决定，
+ * SDK 是否打进安装包是另一件事，由客户端自己判断。
+ */
+async function resolveUniVerifySettings(env = process.env, db = null) {
+  const saved = await savedSettings(db, 'univerify.');
+  const pick = picker(saved, env);
+  const settings = {
+    verifyUrl: pick('univerify.verifyUrl', 'UNIVERIFY_VERIFY_URL'),
+    appId: pick('univerify.appId', 'UNIVERIFY_APP_ID'),
+    appKey: pick('univerify.appKey', 'UNIVERIFY_APP_KEY'),
+    appSecret: pick('univerify.appSecret', 'UNIVERIFY_APP_SECRET'),
+    enabled: String(saved['univerify.enabled'] || '1').trim() !== '0'
+  };
+  settings.configured = Boolean(settings.enabled && settings.verifyUrl && settings.appId && settings.appKey && settings.appSecret);
+  settings.source = saved['univerify.appSecret'] || saved['univerify.verifyUrl'] ? 'database'
+    : (env.UNIVERIFY_APP_SECRET || env.UNIVERIFY_VERIFY_URL ? 'environment' : 'none');
+  return settings;
+}
+
+/** 云枢校园授权服务地址。客户端回调地址与 client id 固定，不允许后台改动。 */
+async function resolveCampusSettings(env = process.env, db = null) {
+  const saved = await savedSettings(db, 'campus.');
+  const pick = picker(saved, env);
+  const settings = {
+    baseUrl: pick('campus.baseUrl', 'CAMPUS_API_BASE_URL'),
+    enabled: String(saved['campus.enabled'] || '1').trim() !== '0'
+  };
+  settings.configured = Boolean(settings.enabled && settings.baseUrl);
+  settings.source = saved['campus.baseUrl'] ? 'database' : (env.CAMPUS_API_BASE_URL ? 'environment' : 'none');
+  return settings;
+}
+
+/** 个推（推送）配置。服务端下发尚未实现，这里只做配置存取与后台展示。 */
+async function resolvePushSettings(env = process.env, db = null) {
+  const saved = await savedSettings(db, 'push.');
+  const pick = picker(saved, env);
+  const settings = {
+    appId: pick('push.appId', 'GETUI_APP_ID'),
+    appKey: pick('push.appKey', 'GETUI_APP_KEY'),
+    masterSecret: pick('push.masterSecret', 'GETUI_MASTER_SECRET'),
+    enabled: String(saved['push.enabled'] || '1').trim() !== '0'
+  };
+  settings.configured = Boolean(settings.enabled && settings.appId && settings.appKey && settings.masterSecret);
+  settings.source = saved['push.masterSecret'] || saved['push.appId'] ? 'database'
+    : (env.GETUI_MASTER_SECRET || env.GETUI_APP_ID ? 'environment' : 'none');
+  return settings;
+}
+
+async function verifyUniVerify(form, env, db = null) {
+  const settings = await resolveUniVerifySettings(env, db);
+  const { verifyUrl: url, appId: id, appKey: key, appSecret: secret } = settings;
+  if (!settings.configured || !url || !id || !key || !secret) throw new HttpError(503, '本机号码登录尚未配置');
   const timestamp = String(Date.now());
   const sign = crypto.createHmac('sha256', secret).update(`${id}\n${key}\n${timestamp}\n${form.openid}`).digest('hex');
   const data = await request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -93,5 +170,7 @@ async function verifyUniVerify(form, env) {
 
 module.exports = {
   request, sendSms, aiSuggest, verifyUniVerify,
-  AI_SETTING_KEYS, AI_DEFAULT_MAX_INPUT_BYTES, isAiSettingKey, resolveAiSettings
+  AI_SETTING_KEYS, AI_DEFAULT_MAX_INPUT_BYTES, isAiSettingKey, resolveAiSettings,
+  isSmsSettingKey, resolveSmsSettings, resolveMailSettings, isMailSettingKey,
+  isIntegrationSettingKey, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings
 };

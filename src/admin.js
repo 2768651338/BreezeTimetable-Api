@@ -4,7 +4,9 @@ const { hashPassword, verifyPassword, newToken } = require('./auth');
 const { tokenHash, importSchema } = require('./db');
 const { HttpError, text, readBody, ok } = require('./http');
 const { rebrand } = require('./brand');
-const { resolveAiSettings } = require('./integrations');
+const { resolveAiSettings, resolveSmsSettings, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings, resolveMailSettings } = require('./integrations');
+const { SMS_PROVIDERS, sendSmsCode } = require('./sms');
+const { MAIL_PROVIDERS, mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
 
 /** 密钥只展示首尾少量字符，任何响应都不回显明文。 */
 function maskSecret(secret) {
@@ -115,8 +117,18 @@ async function handleAdmin(req, res, db, url, env) {
     const row = await db.get('SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM timetables) AS backups, ' +
       '(SELECT COUNT(*) FROM shares) AS shares, (SELECT COUNT(*) FROM sessions) AS sessions, ' +
       '(SELECT COUNT(*) FROM sessions WHERE expires_at > ?) AS activeSessions', [Date.now()]);
-    const ai = await resolveAiSettings(env, db);
-    ok(res, { ...row, integrations: { sms: false, ai: ai.configured, uniVerify: Boolean(env.UNIVERIFY_VERIFY_URL) }, administrator: admin.name }); return true;
+    const [ai, sms, univerify, campus, push, mail] = await Promise.all([
+      resolveAiSettings(env, db), resolveSmsSettings(env, db), resolveUniVerifySettings(env, db),
+      resolveCampusSettings(env, db), resolvePushSettings(env, db), resolveMailSettings(env, db)
+    ]);
+    ok(res, {
+      ...row,
+      integrations: {
+        sms: sms.configured, ai: ai.configured, uniVerify: univerify.configured,
+        campus: campus.configured, push: push.configured, mail: mail.configured
+      },
+      administrator: admin.name
+    }); return true;
   }
   if (route === '/admin/api/users' && req.method === 'GET') {
     const query = text(url.searchParams.get('q') || '', 100, '搜索内容');
@@ -202,6 +214,10 @@ async function handleAdmin(req, res, db, url, env) {
   }
   if (route === '/admin/api/integrations' && req.method === 'GET') {
     const settings = await resolveAiSettings(env, db);
+    const [sms, univerify, campus, push, mail] = await Promise.all([
+      resolveSmsSettings(env, db), resolveUniVerifySettings(env, db), resolveCampusSettings(env, db),
+      resolvePushSettings(env, db), resolveMailSettings(env, db)
+    ]);
     const usage = await db.get('SELECT COUNT(*) AS total, ' +
       "SUM(outcome = 'ok') AS ok, SUM(created_at > ?) AS recent FROM edu_ai_log", [Date.now() - 7 * 86400_000]);
     ok(res, {
@@ -210,11 +226,46 @@ async function handleAdmin(req, res, db, url, env) {
         model: settings.model, timeoutMs: settings.timeoutMs, maxInputBytes: settings.maxInputBytes,
         apiKeySet: Boolean(settings.apiKey), apiKeyMasked: settings.apiKey ? maskSecret(settings.apiKey) : ''
       },
+      // 所有密钥字段只回「是否已设置」与掩码，明文永不回传。
+      sms: {
+        configured: sms.configured, source: sms.source, provider: sms.provider, baseUrl: sms.baseUrl,
+        appId: sms.appId, appKey: sms.appKey, signName: sms.signName, templateId: sms.templateId,
+        templateParam: sms.templateParam, codeLength: sms.codeLength, ttlMs: sms.ttlMs,
+        resendSeconds: sms.resendSeconds, timeoutMs: sms.timeoutMs, enabled: sms.enabled,
+        appSecretSet: Boolean(sms.appSecret), appSecretMasked: sms.appSecret ? maskSecret(sms.appSecret) : ''
+      },
+      uniVerify: {
+        configured: univerify.configured, source: univerify.source, verifyUrl: univerify.verifyUrl,
+        appId: univerify.appId, appKey: univerify.appKey, enabled: univerify.enabled,
+        appSecretSet: Boolean(univerify.appSecret),
+        appSecretMasked: univerify.appSecret ? maskSecret(univerify.appSecret) : ''
+      },
+      campus: { configured: campus.configured, source: campus.source, baseUrl: campus.baseUrl, enabled: campus.enabled },
+      push: {
+        configured: push.configured, source: push.source, appId: push.appId, appKey: push.appKey, enabled: push.enabled,
+        masterSecretSet: Boolean(push.masterSecret),
+        masterSecretMasked: push.masterSecret ? maskSecret(push.masterSecret) : ''
+      },
+      mail: {
+        configured: mail.configured, source: mail.source, provider: mail.provider, host: mail.host,
+        port: mail.port, secure: mail.secure, username: mail.username, from: mail.from, fromName: mail.fromName,
+        baseUrl: mail.baseUrl, ttlMs: mail.ttlMs, resendSeconds: mail.resendSeconds,
+        timeoutMs: mail.timeoutMs, codeLength: mail.codeLength, enabled: mail.enabled,
+        passwordSet: Boolean(mail.password), passwordMasked: mail.password ? maskSecret(mail.password) : ''
+      },
       usage: { total: usage?.total || 0, ok: usage?.ok || 0, recent: usage?.recent || 0 }
     }); return true;
   }
   if (route === '/admin/api/integrations' && req.method === 'POST') {
     const form = await readBody(req, 8192); mutation(req, form);
+    // 分段保存：form.section 为空时按老客户端的 AI 表单处理，保持接口向后兼容。
+    const section = text(form.section || 'ai', 32, '配置分段') || 'ai';
+    if (section === 'sms') { await saveSmsSettings(db, env, form); return true; }
+    if (section === 'uniVerify') { await saveUniVerifySettings(db, env, form); return true; }
+    if (section === 'campus') { await saveCampusSettings(db, env, form); return true; }
+    if (section === 'push') { await savePushSettings(db, env, form); return true; }
+    if (section === 'mail') { await saveMailSettings(db, env, form); return true; }
+    if (section !== 'ai') throw new HttpError(400, '配置分段无效');
     const current = await resolveAiSettings(env, db);
     const baseUrl = text(form.baseUrl, 2048, 'AI 服务地址');
     if (baseUrl) {
@@ -245,7 +296,148 @@ async function handleAdmin(req, res, db, url, env) {
     });
     ok(res, { configured: Boolean(apiKey && model) && enabled }); return true;
   }
+  // ---- 分段设置的联通性测试：直接打真实服务，只回报成功与否，不回显任何密钥 ----
+  if (route === '/admin/api/integrations/sms/test' && req.method === 'POST') {
+    const form = await readBody(req, 8192); mutation(req, form);
+    const phone = text(form.phone, 32, '测试手机号');
+    if (!/^1\d{10}$/.test(phone)) throw new HttpError(400, '手机号格式无效');
+    const settings = await resolveSmsSettings(env, db);
+    if (!settings.configured) throw new HttpError(400, '短信服务尚未配置完整，无法测试');
+    await db.run('DELETE FROM sms_codes WHERE phone = ?', [phone]);
+    const result = await sendSmsCode(db, phone, settings);
+    await db.run('DELETE FROM sms_codes WHERE phone = ?', [phone]);
+    ok(res, { provider: settings.provider, codeLength: result.codeLength }); return true;
+  }
+  if (route === '/admin/api/integrations/mail/test' && req.method === 'POST') {
+    const form = await readBody(req, 8192); mutation(req, form);
+    const address = mailAddress(form.email);
+    if (!address) throw new HttpError(400, '邮箱格式无效');
+    const settings = await resolveMailSettings(env, db);
+    if (!settings.configured) throw new HttpError(400, '邮箱服务尚未配置完整，无法测试');
+    const code = mailCode(settings.codeLength);
+    const mail = buildCodeMail(code, settings.ttlMs);
+    await sendMail(settings, { to: address, subject: `[测试] ${mail.subject}`, text: mail.text });
+    ok(res, { provider: settings.provider, from: settings.from }); return true;
+  }
   throw new HttpError(404, '管理接口不存在');
+}
+
+/** 一次写多行 app_settings；所有分段共用。 */
+async function persistSettings(db, rows) {
+  await db.transaction(async (tx) => {
+    for (const [key, value] of Object.entries(rows)) {
+      await tx.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?) ' +
+        'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)', [key, value, Date.now()]);
+    }
+  });
+}
+
+/** 布尔表单一律用 '1'/'0' 落库，避免出现 'true' 这种读回时判断不一致的值。 */
+function flag(form, key, fallback) {
+  const raw = form[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  return String(raw) === '1' || String(raw) === 'true';
+}
+
+/** 密钥留空表示保持原值；clearSecret=1 才清除。 */
+function keepSecret(form, field, current) {
+  if (String(form[`clear_${field}`] || form.clearSecret || '') === '1') return '';
+  const submitted = typeof form[field] === 'string' ? form[field].trim() : '';
+  return submitted || current;
+}
+
+function httpsOnly(value, label) {
+  if (!value) return '';
+  const parsed = safeUrl(value);
+  if (!parsed.startsWith('https://')) throw new HttpError(400, `${label}必须使用 HTTPS`);
+  return parsed;
+}
+
+function boundedInt(value, fallback, min, max, label) {
+  const parsed = Number(value || fallback);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new HttpError(400, label);
+  return parsed;
+}
+
+async function saveSmsSettings(db, env, form) {
+  const current = await resolveSmsSettings(env, db);
+  const provider = text(form.provider, 32, '短信服务商') || 'luosimao';
+  if (!SMS_PROVIDERS.includes(provider)) throw new HttpError(400, '短信服务商无效');
+  const baseUrl = httpsOnly(text(form.baseUrl, 2048, '短信接口地址'), '短信接口地址');
+  const templateParam = text(form.templateParam, 4000, '短信模板参数');
+  if (templateParam.includes('{code}') === false && templateParam) throw new HttpError(400, '短信模板须包含 {code} 占位符');
+  const appSecret = keepSecret(form, 'appSecret', current.appSecret);
+  await persistSettings(db, {
+    'sms.provider': provider,
+    'sms.baseUrl': baseUrl,
+    'sms.appId': text(form.appId, 200, '短信 AppID'),
+    'sms.appKey': text(form.appKey, 200, '短信 AppKey'),
+    'sms.appSecret': appSecret ? text(appSecret, 1024, '短信密钥') : '',
+    'sms.signName': text(form.signName, 100, '短信签名'),
+    'sms.templateId': text(form.templateId, 100, '短信模板 ID'),
+    'sms.templateParam': templateParam,
+    'sms.codeLength': String(boundedInt(form.codeLength, 6, 4, 8, '验证码位数须为 4 至 8')),
+    'sms.ttlMs': String(boundedInt(form.ttlMs, 5 * 60_000, 60_000, 30 * 60_000, '验证码有效期须为 1 至 30 分钟')),
+    'sms.resendSeconds': String(boundedInt(form.resendSeconds, 60, 10, 600, '重发间隔须为 10 至 600 秒')),
+    'sms.timeoutMs': String(boundedInt(form.timeoutMs, 15_000, 3_000, 60_000, '超时须为 3 至 60 秒')),
+    'sms.enabled': flag(form, 'enabled', true) ? '1' : '0'
+  });
+}
+
+async function saveUniVerifySettings(db, env, form) {
+  const current = await resolveUniVerifySettings(env, db);
+  const verifyUrl = httpsOnly(text(form.verifyUrl, 2048, '一键登录地址'), '一键登录地址');
+  await persistSettings(db, {
+    'univerify.verifyUrl': verifyUrl,
+    'univerify.appId': text(form.appId, 200, '一键登录 AppID'),
+    'univerify.appKey': text(form.appKey, 200, '一键登录 AppKey'),
+    'univerify.appSecret': keepSecret(form, 'appSecret', current.appSecret),
+    'univerify.enabled': flag(form, 'enabled', true) ? '1' : '0'
+  });
+}
+
+async function saveCampusSettings(db, env, form) {
+  const baseUrl = httpsOnly(text(form.baseUrl, 2048, '云枢校园服务地址'), '云枢校园服务地址');
+  await persistSettings(db, {
+    'campus.baseUrl': baseUrl,
+    'campus.enabled': flag(form, 'enabled', true) ? '1' : '0'
+  });
+}
+
+async function savePushSettings(db, env, form) {
+  const current = await resolvePushSettings(env, db);
+  await persistSettings(db, {
+    'push.appId': text(form.appId, 200, '推送 AppID'),
+    'push.appKey': text(form.appKey, 200, '推送 AppKey'),
+    'push.masterSecret': keepSecret(form, 'masterSecret', current.masterSecret),
+    'push.enabled': flag(form, 'enabled', true) ? '1' : '0'
+  });
+}
+
+async function saveMailSettings(db, env, form) {
+  const current = await resolveMailSettings(env, db);
+  const provider = text(form.provider, 32, '邮件服务商') || 'smtp';
+  if (!MAIL_PROVIDERS.includes(provider)) throw new HttpError(400, '邮件服务商无效');
+  const host = text(form.host, 255, '邮件服务器地址');
+  if (host && !/^[A-Za-z0-9.-]+$/.test(host)) throw new HttpError(400, '邮件服务器地址无效');
+  const from = mailAddress(form.from || '');
+  if (form.from && !from) throw new HttpError(400, '发件邮箱格式无效');
+  await persistSettings(db, {
+    'mail.provider': provider,
+    'mail.host': host,
+    'mail.port': String(boundedInt(form.port, provider === 'smtp' ? 465 : 587, 1, 65535, '端口须为 1 至 65535')),
+    'mail.secure': flag(form, 'secure', true) ? '1' : '0',
+    'mail.username': text(form.username, 320, '邮箱账号'),
+    'mail.password': keepSecret(form, 'password', current.password),
+    'mail.from': from,
+    'mail.fromName': text(form.fromName, 100, '发件人名称'),
+    'mail.baseUrl': httpsOnly(text(form.baseUrl, 2048, '邮件接口地址'), '邮件接口地址'),
+    'mail.ttlMs': String(boundedInt(form.ttlMs, 5 * 60_000, 60_000, 30 * 60_000, '验证码有效期须为 1 至 30 分钟')),
+    'mail.resendSeconds': String(boundedInt(form.resendSeconds, 60, 10, 600, '重发间隔须为 10 至 600 秒')),
+    'mail.timeoutMs': String(boundedInt(form.timeoutMs, 15_000, 3_000, 60_000, '超时须为 3 至 60 秒')),
+    'mail.codeLength': String(boundedInt(form.codeLength, 6, 4, 8, '验证码位数须为 4 至 8')),
+    'mail.enabled': flag(form, 'enabled', true) ? '1' : '0'
+  });
 }
 
 module.exports = { handleAdmin, administrator };

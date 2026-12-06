@@ -2,10 +2,13 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { createDatabase } = require('./db');
+const { createDatabase, tokenHash } = require('./db');
 const { hashPassword, verifyPassword, issueSession, requireUser } = require('./auth');
 const { HttpError, text, multilineText, safeJson, readBody, ok, fail } = require('./http');
-const { request, sendSms, aiSuggest, verifyUniVerify, isAiSettingKey, resolveAiSettings } = require('./integrations');
+const { request, sendSms, aiSuggest, verifyUniVerify, isAiSettingKey, resolveAiSettings,
+  isIntegrationSettingKey, resolveSmsSettings, resolveMailSettings, resolveUniVerifySettings,
+  resolveCampusSettings } = require('./integrations');
+const { mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
 const { parseTimetable, PART_LIMIT } = require('./edu-ai');
 const { parseDeterministic } = require('./edu-parse');
 const { handleAdmin } = require('./admin');
@@ -14,15 +17,25 @@ const { createCampusRequest, exchangeCampusAuthorization, campusStatus } = requi
 
 async function appConfig(env, db) {
   const saved = Object.fromEntries((await db.all('SELECT setting_key, value FROM app_settings')).map((row) => [row.setting_key, row.value]));
-  // 公开接口绝不能带出 AI 等第三方凭据；整表摊开时必须显式剔除。
-  for (const key of Object.keys(saved)) { if (isAiSettingKey(key)) delete saved[key]; }
+  // 公开接口绝不能带出 AI / 短信 / 邮件等第三方凭据；整表摊开时必须按前缀显式剔除。
+  for (const key of Object.keys(saved)) { if (isIntegrationSettingKey(key)) delete saved[key]; }
+  const [sms, univerify, campus, mail] = await Promise.all([
+    resolveSmsSettings(env, db), resolveUniVerifySettings(env, db), resolveCampusSettings(env, db), resolveMailSettings(env, db)
+  ]);
   const website = env.PUBLIC_URL;
   const config = {
     keyKey: 'ebBPeQnm', name: APP_NAME, description: APP_NAME + '帮助你管理课程与考试，支持教务导入、课表分享、云端备份与恢复，并提供课前提醒、桌面小组件和课程时钟。',
     ...saved, website: saved.website || website, aboutYunshuWebsite: saved.aboutYunshuWebsite || website,
     aboutYunshuWebsiteShow: '1', logo: saved.logo || '', mail: saved.mail || '',
     version: saved.version || env.APP_VERSION || '1.0.0', versionCode: Number(saved.versionCode || env.APP_VERSION_CODE || 1001),
-    versionIntro: saved.versionIntro || env.APP_VERSION_NOTES || '', androidUrl: saved.androidUrl || env.APP_DOWNLOAD_URL || null
+    versionIntro: saved.versionIntro || env.APP_VERSION_NOTES || '', androidUrl: saved.androidUrl || env.APP_DOWNLOAD_URL || null,
+    // 客户端据此决定入口显隐与倒计时，只暴露开关与限额，绝不带出任何凭据。
+    integrations: {
+      sms: { enabled: sms.configured, resendSeconds: sms.resendSeconds, codeLength: sms.codeLength },
+      uniVerify: { enabled: univerify.configured },
+      campus: { enabled: campus.configured },
+      mail: { enabled: mail.configured, resendSeconds: mail.resendSeconds, codeLength: mail.codeLength }
+    }
   };
   config.name = rebrand(config.name); config.description = rebrand(config.description);
   return config;
@@ -55,6 +68,73 @@ function checkEduAiRate(uid) {
 async function recordEduAi(db, uid, row) {
   await db.run('INSERT INTO edu_ai_log(uid, created_at, input_bytes, parts, courses, notices, outcome, duration_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
     [uid, Date.now(), row.inputBytes, row.parts, row.courses, row.notices, row.outcome, row.durationMs]);
+}
+
+/** 邮箱绑定是可选能力：后台没配好发信时，客户端连入口都不显示。 */
+async function emailStatus(db, env, uid) {
+  const settings = await resolveMailSettings(env, db);
+  const row = await db.get('SELECT email, verified, created_at FROM user_emails WHERE uid = ?', [uid]);
+  return {
+    mailEnabled: settings.configured,
+    bound: Boolean(row),
+    email: row ? row.email : '',
+    verified: Boolean(row && Number(row.verified) === 1),
+    boundAt: row ? Number(row.created_at) : 0
+  };
+}
+
+/**
+ * 发送绑定邮箱的验证码。
+ *
+ * 邮箱可能被别人占用，这里不做「是否已被绑定」的预检：预检会把「谁绑了这个邮箱」
+ * 泄漏给任何登录用户。真正的冲突在 bindEmail 的事务里以唯一键为准。
+ */
+async function requestEmailCode(db, env, uid, form) {
+  const settings = await resolveMailSettings(env, db);
+  if (!settings.configured) throw new HttpError(503, '邮箱服务尚未配置，请联系管理员');
+  const address = mailAddress(form.email);
+  if (!address) throw new HttpError(400, '邮箱格式无效');
+  const now = Date.now();
+  const recent = await db.get('SELECT last_sent_at FROM email_codes WHERE email = ?', [address]);
+  if (recent && now - Number(recent.last_sent_at) < settings.resendSeconds * 1000) {
+    throw new HttpError(429, '发送过于频繁，请稍后再试');
+  }
+  const code = mailCode(settings.codeLength);
+  const mail = buildCodeMail(code, settings.ttlMs);
+  await sendMail(settings, { to: address, subject: mail.subject, text: mail.text });
+  await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at) VALUES(?, ?, ?, 0, ?) ' +
+    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at)',
+    [address, tokenHash(code), now + settings.ttlMs, now]);
+  return { resendSeconds: settings.resendSeconds, codeLength: settings.codeLength };
+}
+
+async function bindEmail(db, uid, form) {
+  const address = mailAddress(form.email);
+  if (!address) throw new HttpError(400, '邮箱格式无效');
+  if (typeof form.code !== 'string' || !new RegExp(`^\\d{4,8}$`).test(form.code.trim())) {
+    throw new HttpError(400, '验证码格式无效');
+  }
+  const code = form.code.trim();
+  return db.transaction(async (tx) => {
+    const owner = await tx.get('SELECT id, disabled FROM users WHERE id = ? FOR UPDATE', [uid]);
+    if (!owner || owner.disabled) throw new HttpError(403, '账号已停用');
+    const row = await tx.get('SELECT * FROM email_codes WHERE email = ? FOR UPDATE', [address]);
+    if (!row || Number(row.expires_at) <= Date.now() || Number(row.attempts) >= 5) {
+      throw new HttpError(403, '验证码错误或已失效');
+    }
+    if (!crypto.timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(tokenHash(code)))) {
+      await tx.run('UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?', [address]);
+      throw new HttpError(403, '验证码错误或已失效');
+    }
+    const taken = await tx.get('SELECT uid FROM user_emails WHERE email = ? AND uid <> ?', [address, uid]);
+    if (taken) throw new HttpError(409, '该邮箱已被其他账号绑定');
+    const now = Date.now();
+    await tx.run('INSERT INTO user_emails(uid, email, verified, created_at, updated_at) VALUES(?, ?, 1, ?, ?) ' +
+      'ON DUPLICATE KEY UPDATE email = VALUES(email), verified = 1, updated_at = VALUES(updated_at)',
+      [uid, address, now, now]);
+    await tx.run('DELETE FROM email_codes WHERE email = ?', [address]);
+    return { bound: true, email: address, verified: true };
+  });
 }
 
 async function loginResponse(db, user, env) {  if (user.disabled) throw new HttpError(403, '账号已停用');
@@ -99,6 +179,7 @@ async function cleanup(db) {
   const now = Date.now();
   await db.run('DELETE FROM sessions WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM sms_codes WHERE expires_at < ?', [now - 86400000]);
+  await db.run('DELETE FROM email_codes WHERE expires_at < ?', [now - 86400000]);
   await db.run('DELETE FROM shares WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM admin_sessions WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM campus_auth_requests WHERE expires_at <= ?', [now]);
@@ -166,7 +247,7 @@ async function createApp(options = {}) {
         ok(res, await loginResponse(db, await phoneUser(db, phone), env)); return;
       }
       if (route === '/typechoUsers/univerifyLogin' && req.method === 'POST') {
-        const phone = await verifyUniVerify({ access_token: text(form.access_token, 4096, '授权凭证', true), openid: text(form.openid, 512, '授权标识', true) }, env);
+        const phone = await verifyUniVerify({ access_token: text(form.access_token, 4096, '授权凭证', true), openid: text(form.openid, 512, '授权标识', true) }, env, db);
         ok(res, await loginResponse(db, await phoneUser(db, phone), env)); return;
       }
       if (route === '/appAuth/request' && req.method === 'POST') {
@@ -186,6 +267,22 @@ async function createApp(options = {}) {
       }
       if (route === '/account/campus/bind' && req.method === 'POST') {
         await exchangeCampusAuthorization(db, form, env, user); ok(res, { bound: true }); return;
+      }
+      if (route === '/account/email' && req.method === 'GET') { ok(res, await emailStatus(db, env, user.uid)); return; }
+      if (route === '/account/email/code' && req.method === 'POST') {
+        ok(res, await requestEmailCode(db, env, user.uid, form)); return;
+      }
+      if (route === '/account/email/bind' && req.method === 'POST') {
+        ok(res, await bindEmail(db, user.uid, form)); return;
+      }
+      if (route === '/account/email/unbind' && req.method === 'POST') {
+        await db.transaction(async (tx) => {
+          const row = await tx.get('SELECT email FROM user_emails WHERE uid = ? FOR UPDATE', [user.uid]);
+          if (!row) throw new HttpError(400, '当前账号尚未绑定邮箱');
+          await tx.run('DELETE FROM user_emails WHERE uid = ?', [user.uid]);
+          await tx.run('DELETE FROM email_codes WHERE email = ?', [row.email]);
+        });
+        ok(res, { bound: false }); return;
       }
       if (route === '/typechoUsers/userStatus' && req.method === 'POST') { ok(res, { uid: user.uid, name: user.name }); return; }
       if (route === '/typechoUsers/signOut' && req.method === 'POST') {
