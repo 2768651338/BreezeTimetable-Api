@@ -96,5 +96,8 @@ CREATE TABLE IF NOT EXISTS email_codes (
   code_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   expires_at BIGINT UNSIGNED NOT NULL, attempts INT UNSIGNED NOT NULL DEFAULT 0,
   last_sent_at BIGINT UNSIGNED NOT NULL,
+  -- 同一张表承载「绑定邮箱」与「邮箱登录/注册」两种验证码，用途必须分开，
+  -- 否则一个登录码可以被当成绑定码用掉（或反过来）。
+  purpose VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'bind',
   PRIMARY KEY (email), KEY email_codes_expiry (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;

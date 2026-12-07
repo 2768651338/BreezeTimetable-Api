@@ -273,7 +273,7 @@ async function handleAdmin(req, res, db, url, env) {
       push: savePushSettings, mail: saveMailSettings
     };
     if (Object.hasOwn(savers, section)) {
-      await savers[section](db, env, form);
+      await savers[section](db, env, form, admin.id);
       ok(res, { section, saved: true }); return true;
     }
     if (section !== 'ai') throw new HttpError(400, '配置分段无效');
@@ -370,29 +370,55 @@ function boundedInt(value, fallback, min, max, label) {
   return parsed;
 }
 
-async function saveSmsSettings(db, env, form) {
-  const current = await resolveSmsSettings(env, db);
-  const provider = text(form.provider, 32, '短信服务商') || 'luosimao';
-  if (!SMS_PROVIDERS.includes(provider)) throw new HttpError(400, '短信服务商无效');
-  const baseUrl = httpsOnly(text(form.baseUrl, 2048, '短信接口地址'), '短信接口地址');
-  const templateParam = text(form.templateParam, 4000, '短信模板参数');
-  if (templateParam.includes('{code}') === false && templateParam) throw new HttpError(400, '短信模板须包含 {code} 占位符');
-  const appSecret = keepSecret(form, 'appSecret', current.appSecret);
-  await persistSettings(db, {
-    'sms.provider': provider,
-    'sms.baseUrl': baseUrl,
-    'sms.appId': text(form.appId, 200, '短信 AppID'),
-    'sms.appKey': text(form.appKey, 200, '短信 AppKey'),
-    'sms.appSecret': appSecret ? text(appSecret, 1024, '短信密钥') : '',
-    'sms.signName': text(form.signName, 100, '短信签名'),
-    'sms.templateId': text(form.templateId, 100, '短信模板 ID'),
-    'sms.templateParam': templateParam,
-    'sms.codeLength': String(boundedInt(form.codeLength, 6, 4, 8, '验证码位数须为 4 至 8')),
-    'sms.ttlMs': String(boundedInt(form.ttlMs, 5 * 60_000, 60_000, 30 * 60_000, '验证码有效期须为 1 至 30 分钟')),
-    'sms.resendSeconds': String(boundedInt(form.resendSeconds, 60, 10, 600, '重发间隔须为 10 至 600 秒')),
-    'sms.timeoutMs': String(boundedInt(form.timeoutMs, 15_000, 3_000, 60_000, '超时须为 3 至 60 秒')),
-    'sms.enabled': flag(form, 'enabled', true) ? '1' : '0'
-  });
+const SMS_PROVIDER_FIELDS = {
+  luosimao: ['templateParam'],
+  submail: ['appId', 'templateParam'],
+  aliyun: ['appKey', 'signName', 'templateId'],
+  unicloud: ['templateId'],
+  custom: ['signName', 'templateParam']
+};
+const SMS_FIELD_RULES = {
+  appId: [200, '短信 AppID'],
+  appKey: [200, '短信 AppKey'],
+  signName: [100, '短信签名'],
+  templateId: [100, '短信模板 ID'],
+  templateParam: [4000, '短信模板参数']
+};
+
+async function saveSmsSettings(db, env, form, adminId) {
+  const audit = { adminId, provider: 'unknown' };
+  try {
+    const provider = text(form.provider, 32, '短信服务商') || 'luosimao';
+    if (!SMS_PROVIDERS.includes(provider)) throw new HttpError(400, '短信服务商无效');
+    audit.provider = provider;
+    const rows = {
+      'sms.provider': provider,
+      'sms.baseUrl': httpsOnly(text(form.baseUrl, 2048, '短信接口地址'), '短信接口地址'),
+      'sms.codeLength': String(boundedInt(form.codeLength, 6, 4, 8, '验证码位数须为 4 至 8')),
+      'sms.ttlMs': String(boundedInt(form.ttlMs, 5 * 60_000, 60_000, 30 * 60_000, '验证码有效期须为 1 至 30 分钟')),
+      'sms.resendSeconds': String(boundedInt(form.resendSeconds, 60, 10, 600, '重发间隔须为 10 至 600 秒')),
+      'sms.timeoutMs': String(boundedInt(form.timeoutMs, 15_000, 3_000, 60_000, '超时须为 3 至 60 秒')),
+      'sms.enabled': flag(form, 'enabled', true) ? '1' : '0'
+    };
+    // 仅校验并更新当前服务商提交的专属字段；隐藏或省略的字段保留原值。
+    for (const field of SMS_PROVIDER_FIELDS[provider]) {
+      if (!Object.hasOwn(form, field)) continue;
+      const [limit, label] = SMS_FIELD_RULES[field];
+      const value = text(form[field], limit, label);
+      if (field === 'templateParam' && value && !value.includes('{code}')) {
+        throw new HttpError(400, '短信模板须包含 {code} 占位符');
+      }
+      rows[`sms.${field}`] = value;
+    }
+    const current = await resolveSmsSettings(env, db);
+    const appSecret = keepSecret(form, 'appSecret', current.appSecret);
+    rows['sms.appSecret'] = appSecret ? text(appSecret, 1024, '短信密钥') : '';
+    await persistSettings(db, rows);
+  } catch (error) {
+    console.warn(`[${new Date().toISOString()}] admin.sms.save`, { ...audit, outcome: 'failed', status: error instanceof HttpError ? error.status : 500 });
+    throw error;
+  }
+  console.info(`[${new Date().toISOString()}] admin.sms.save`, { ...audit, outcome: 'saved' });
 }
 
 async function saveUniVerifySettings(db, env, form) {

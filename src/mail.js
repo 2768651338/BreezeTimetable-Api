@@ -292,16 +292,27 @@ async function sendMail(settings, { to, subject, text }) {
 }
 
 /** 验证码邮件正文；抽成纯函数便于单测直接断言文案与位数。 */
-function buildCodeMail(code, ttlMs) {
+/**
+ * 验证码邮件正文。
+ *
+ * 同一张 email_codes 表承载两种用途：绑定已登录账号的邮箱、以及凭邮箱登录/注册。
+ * 两者必须在邮件里说清楚，用户才知道这个码能做什么；文案由调用方传入，
+ * 默认保持原有的「绑定邮箱」措辞，不动既有行为。
+ */
+function buildCodeMail(code, ttlMs, options = {}) {
   const minutes = Math.max(1, Math.round(ttlMs / 60_000));
+  const title = typeof options.title === 'string' && options.title.trim()
+    ? options.title.trim() : '你正在为晚风课表账号绑定邮箱，验证码为：';
+  const footer = typeof options.footer === 'string' && options.footer.trim()
+    ? options.footer.trim() : '若非本人操作，请忽略本邮件。';
   return {
     subject: '晚风课表邮箱验证码',
     text: [
-      '你正在为晚风课表账号绑定邮箱，验证码为：',
+      title,
       '',
       code,
       '',
-      `${minutes} 分钟内有效。若非本人操作，请忽略本邮件。`,
+      `${minutes} 分钟内有效。${footer}`,
       '',
       '晚风课表'
     ].join('\r\n')

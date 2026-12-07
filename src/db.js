@@ -37,6 +37,30 @@ async function importSchema(env = process.env) {
   finally { await connection.end(); }
 }
 
+/**
+ * 存量库补列。
+ *
+ * sql/init.sql 全是 CREATE TABLE IF NOT EXISTS，已经存在的表不会被改写；而 Oracle
+ * MySQL 5.7 没有 ADD COLUMN IF NOT EXISTS，所以只能先查 information_schema 再补。
+ * 每条升级都必须幂等：列已存在就跳过，表不存在也跳过（交给 init.sql 建表时带上）。
+ */
+const COLUMN_UPGRADES = [
+  ['email_codes', 'purpose',
+    "ALTER TABLE email_codes ADD COLUMN purpose VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'bind' AFTER last_sent_at"]
+];
+
+async function upgradeSchema(db) {
+  for (const [table, column, sql] of COLUMN_UPGRADES) {
+    const tableRow = await db.get('SELECT COUNT(*) AS present FROM information_schema.TABLES ' +
+      'WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?', [table]);
+    if (!Number(tableRow?.present)) continue;
+    const columnRow = await db.get('SELECT COUNT(*) AS present FROM information_schema.COLUMNS ' +
+      'WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?', [table, column]);
+    if (Number(columnRow?.present)) continue;
+    await db.run(sql);
+  }
+}
+
 function isSupportedMysqlVersion(info) {
   if (!info || typeof info.version !== 'string' || typeof info.comment !== 'string') return false;
   return /^5\.7\.44(?:$|[-+])/.test(info.version) &&
@@ -92,6 +116,7 @@ async function createDatabase(env = process.env, options = {}) {
       throw new Error('数据库必须是 Oracle MySQL 5.7.44，当前为 ' + (version?.version || 'unknown') + ' (' + (version?.comment || 'unknown') + ')');
     }
     if (options.initialize) await importSchema(env);
+    await upgradeSchema(db);
     if (options.bootstrap !== false) {
       await db.withLock('bootstrap-admin', async (tx) => {
         if (await tx.get('SELECT id FROM admins LIMIT 1')) return;
@@ -107,4 +132,4 @@ async function createDatabase(env = process.env, options = {}) {
 }
 
 const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
-module.exports = { createDatabase, databaseOptions, connectionOptions, importSchema, tokenHash, isSupportedMysqlVersion };
+module.exports = { createDatabase, databaseOptions, connectionOptions, importSchema, upgradeSchema, tokenHash, isSupportedMysqlVersion };

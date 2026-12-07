@@ -371,9 +371,9 @@ test('every non-AI settings section answers with parseable JSON', async () => {
   const headers = { 'X-Admin-Token': adminToken };
   const save = async (fields) => call('/admin/api/integrations', { method: 'POST', headers, fields: { ...fields, csrf: adminToken } });
   const saved = await Promise.all([
-    save({ section: 'sms', provider: 'unicloud', baseUrl: 'https://example.invalid/yunshu-sms', appId: 'regression-app',
-      appKey: 'regression-key', appSecret: 'regression-secret',
-      signName: '测试签名', templateId: '38827', templateParam: '{"code":"{code}"}', codeLength: '6', ttlMs: '300000',
+    // 与后台页面一致：uniCloud 只提交模板 ID，不提交模板内容、AppID、AppKey 或签名。
+    save({ section: 'sms', provider: 'unicloud', baseUrl: 'https://example.invalid/yunshu-sms',
+      appSecret: 'regression-secret', templateId: '38827', codeLength: '6', ttlMs: '300000',
       resendSeconds: '60', timeoutMs: '15000', enabled: '1' }),
     save({ section: 'uniVerify', protocol: 'unicloud', verifyUrl: 'https://example.invalid/univerify-login',
       appSecret: 'regression-secret', appId: '', appKey: '', enabled: '1' }),
@@ -395,12 +395,72 @@ test('every non-AI settings section answers with parseable JSON', async () => {
   const readBack = await call('/admin/api/integrations', { headers });
   assert.equal(readBack.status, 200);
   assert.equal(readBack.body.data.sms.provider, 'unicloud');
+  assert.equal(readBack.body.data.sms.templateId, '38827');
+  assert.equal(readBack.body.data.sms.templateParam, '');
+  assert.equal(readBack.body.data.sms.configured, true);
   assert.equal(readBack.body.data.uniVerify.protocol, 'unicloud');
   assert.equal(readBack.body.data.mail.host, 'smtp.example.invalid');
   assert.equal(readBack.body.data.push.appId, 'push-app');
 
   await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'sms.%' OR setting_key LIKE 'univerify.%' " +
     "OR setting_key LIKE 'campus.%' OR setting_key LIKE 'push.%' OR setting_key LIKE 'mail.%'");
+});
+
+test('SMS settings only validate and update fields used by the selected provider', async () => {
+  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.body.data.token;
+  const headers = { 'X-Admin-Token': adminToken };
+  const readSms = async () => (await call('/admin/api/integrations', { headers })).body.data.sms;
+  const save = async (fields) => call('/admin/api/integrations', {
+    method: 'POST', headers, fields: { section: 'sms', csrf: adminToken, ...fields }
+  });
+  const { providerUrls } = await readSms();
+  const template = '验证码 {code}，{minutes} 分钟内有效。';
+  const secret = crypto.randomBytes(24).toString('hex');
+  try {
+    assert.equal((await save({ provider: 'luosimao', baseUrl: providerUrls.luosimao,
+      appSecret: secret, templateParam: template })).status, 200);
+    assert.equal((await save({ provider: 'aliyun', baseUrl: providerUrls.aliyun,
+      appKey: crypto.randomBytes(12).toString('hex'), signName: '晚风课表', templateId: 'SMS_123456789' })).status, 200);
+    const before = await readSms();
+
+    // 忽略旧客户端仍提交的无关字段，也不能把它们写进数据库。
+    const uniCloud = { provider: 'unicloud', baseUrl: providerUrls.unicloud, templateId: '38827' };
+    const switched = await save({ ...uniCloud, appKey: '', signName: '', templateParam: '不适用的模板参数' });
+    assert.deepEqual(switched, { status: 200, body: { code: 1, data: { section: 'sms', saved: true }, msg: 'success' } });
+    const after = await readSms();
+    assert.equal(after.provider, 'unicloud');
+    assert.equal(after.templateId, '38827');
+    assert.equal(after.appKey, before.appKey);
+    assert.equal(after.signName, before.signName);
+    assert.equal(after.templateParam, template);
+    assert.equal(after.appSecretSet, true);
+    assert.equal(after.appSecretMasked, before.appSecretMasked);
+    assert.ok(!JSON.stringify(after).includes(secret));
+
+    const invalidTemplate = await save({ provider: 'luosimao', baseUrl: providerUrls.luosimao,
+      templateParam: '缺少验证码占位符' });
+    assert.equal(invalidTemplate.status, 400);
+    assert.equal(invalidTemplate.body.msg, '短信模板须包含 {code} 占位符');
+    const insecureUrl = new URL(uniCloud.baseUrl);
+    insecureUrl.protocol = 'http:';
+    const invalidUrl = await save({ ...uniCloud, baseUrl: insecureUrl.href });
+    assert.equal(invalidUrl.status, 400);
+    assert.equal(invalidUrl.body.msg, '短信接口地址必须使用 HTTPS');
+    assert.deepEqual(await readSms(), after, '拒绝请求后不应改写已存配置');
+
+    // 生效字段显式提交空值仍能清除；取消清除或留空密钥保持原值。
+    assert.equal((await save({ provider: 'luosimao', baseUrl: providerUrls.luosimao, templateParam: '' })).status, 200);
+    assert.equal((await readSms()).templateParam, '');
+    assert.equal((await readSms()).appSecretSet, true);
+    assert.equal((await save({ ...uniCloud, clear_appSecret: '1' })).status, 200);
+    const cleared = await readSms();
+    assert.equal(cleared.appSecretSet, false);
+    assert.equal(cleared.configured, false);
+  } finally {
+    await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'sms.%'");
+  }
 });
 
 test('real MySQL identity resolution: independent accounts, repeat login, binding conflicts and concurrency', async () => {

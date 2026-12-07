@@ -9,6 +9,7 @@ const { request, sendSms, aiSuggest, verifyUniVerify, isAiSettingKey, resolveAiS
   isIntegrationSettingKey, resolveSmsSettings, resolveMailSettings, resolveUniVerifySettings,
   resolveCampusSettings } = require('./integrations');
 const { mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
+const { requestLoginCode, loginWithEmailCode } = require('./email-login');
 const { parseTimetable, PART_LIMIT } = require('./edu-ai');
 const { parseDeterministic } = require('./edu-parse');
 const { handleAdmin } = require('./admin');
@@ -102,9 +103,10 @@ async function requestEmailCode(db, env, uid, form) {
   const code = mailCode(settings.codeLength);
   const mail = buildCodeMail(code, settings.ttlMs);
   await sendMail(settings, { to: address, subject: mail.subject, text: mail.text });
-  await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at) VALUES(?, ?, ?, 0, ?) ' +
-    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at)',
-    [address, tokenHash(code), now + settings.ttlMs, now]);
+  await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at, purpose) VALUES(?, ?, ?, 0, ?, ?) ' +
+    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, ' +
+    'last_sent_at = VALUES(last_sent_at), purpose = VALUES(purpose)',
+    [address, tokenHash(code), now + settings.ttlMs, now, 'bind']);
   return { resendSeconds: settings.resendSeconds, codeLength: settings.codeLength };
 }
 
@@ -122,6 +124,8 @@ async function bindEmail(db, uid, form) {
     if (!row || Number(row.expires_at) <= Date.now() || Number(row.attempts) >= 5) {
       throw new HttpError(403, '验证码错误或已失效');
     }
+    // 只认绑定用途的验证码：登录码可以进账号，不能拿来改绑定关系。
+    if (row.purpose !== 'bind') throw new HttpError(403, '验证码错误或已失效');
     if (!crypto.timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(tokenHash(code)))) {
       await tx.run('UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?', [address]);
       throw new HttpError(403, '验证码错误或已失效');
@@ -252,6 +256,14 @@ async function createApp(options = {}) {
       }
       if (route === '/appAuth/request' && req.method === 'POST') {
         ok(res, await createCampusRequest(db, form, env)); return;
+      }
+      // 邮箱验证码登录 / 注册：与手机号登录同级的公开入口，不进登录态校验。
+      // 「未注册即自动注册」在 loginWithEmailCode 的事务里完成，这里只负责路由。
+      if (route === '/typechoUsers/email/code' && req.method === 'POST') {
+        ok(res, await requestLoginCode(db, env, form, req)); return;
+      }
+      if (route === '/typechoUsers/emailLogin' && req.method === 'POST') {
+        ok(res, await loginResponse(db, await loginWithEmailCode(db, env, form), env)); return;
       }
       if (route === '/appAuth/token' && req.method === 'POST') {
         const result = await exchangeCampusAuthorization(db, form, env);
