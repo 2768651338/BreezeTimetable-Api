@@ -6,9 +6,9 @@
     </div>
     <div class="status-row">
       <span v-for="item in capabilities" :key="item.key" class="status-chip" :class="item.on ? 'ok' : 'off'">
-        {{ item.label }} · {{ item.on ? '已配置' : '未配置' }}
+        {{ item.label }} · {{ item.status || (item.on ? '已配置' : '未配置') }}
       </span>
-      <span class="status-hint">当前生效来源：后台配置优先，其次环境变量</span>
+      <span class="status-hint">可编辑设置优先使用后台配置；云枢校园授权服务由部署统一配置</span>
     </div>
 
     <el-tabs v-model="tab" class="config-tabs">
@@ -133,10 +133,6 @@
       <!-- ---------- 云枢校园 ---------- -->
       <el-tab-pane label="云枢校园" name="campus">
         <el-form class="page-form" v-loading="loading" @submit.prevent="save('campus')">
-          <el-form-item>
-            <p class="form-label">服务地址<span>教务导入与校园身份授权的后端入口，必须 https://</span></p>
-            <el-input v-model="campus.baseUrl" placeholder="https://api.example.com" maxlength="2048" />
-          </el-form-item>
           <el-form-item><el-checkbox v-model="campus.enabled">启用云枢校园入口</el-checkbox></el-form-item>
           <el-alert v-if="error.campus" :title="error.campus" type="error" :closable="false" show-icon class="form-error" />
           <el-button type="primary" native-type="submit" :loading="saving.campus">保存配置</el-button>
@@ -301,7 +297,7 @@ const state = reactive({
   ai: { configured: false, source: 'none', apiKeySet: false, apiKeyMasked: '' },
   sms: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '', providerUrls: {} },
   uniVerify: { configured: false, source: 'none', appSecretSet: false, appSecretMasked: '', protocolUrls: {} },
-  campus: { configured: false, source: 'none' },
+  campus: { configured: false, enabled: true },
   push: { configured: false, source: 'none', masterSecretSet: false, masterSecretMasked: '' },
   mail: { configured: false, source: 'none', passwordSet: false, passwordMasked: '' }
 })
@@ -312,14 +308,14 @@ const clear = reactive({ ai: false, sms: false, uniVerify: false, push: false, m
 const ai = reactive({ baseUrl: '', model: '', apiKey: '', timeoutSeconds: '60', maxInputBytes: '262144', enabled: true })
 const sms = reactive({ provider: 'luosimao', baseUrl: '', appId: '', appKey: '', appSecret: '', signName: '', templateId: '', templateParam: '', codeLength: '6', ttlMinutes: '5', resendSeconds: '60', timeoutSeconds: '15', enabled: true })
 const uniVerify = reactive({ protocol: 'unicloud', verifyUrl: '', appId: '', appKey: '', appSecret: '', enabled: true })
-const campus = reactive({ baseUrl: '', enabled: true })
+const campus = reactive({ enabled: true })
 const push = reactive({ appId: '', appKey: '', masterSecret: '', enabled: true })
 const mail = reactive({ provider: 'smtp', host: '', port: '465', secure: true, username: '', password: '', from: '', fromName: '晚风课表', baseUrl: '', codeLength: '6', ttlMinutes: '5', resendSeconds: '60', timeoutSeconds: '15', enabled: true })
 
 const capabilities = computed(() => [
   { key: 'sms', label: '短信登录', on: state.sms.configured },
   { key: 'uniVerify', label: '本机号码登录', on: state.uniVerify.configured },
-  { key: 'campus', label: '云枢校园', on: state.campus.configured },
+  { key: 'campus', label: '云枢校园', on: state.campus.configured, status: state.campus.enabled === false ? '已停用' : '' },
   { key: 'push', label: '消息推送', on: state.push.configured },
   { key: 'mail', label: '邮箱发信', on: state.mail.configured },
   { key: 'ai', label: 'AI 课表解析', on: state.ai.configured }
@@ -430,7 +426,9 @@ const seconds = (ms) => String(Math.max(3, Math.round((Number(ms) || 15000) / 10
 function fill(data) {
   filling = true
   Object.assign(state.ai, data.ai); Object.assign(state.sms, data.sms)
-  Object.assign(state.uniVerify, data.uniVerify); Object.assign(state.campus, data.campus)
+  Object.assign(state.uniVerify, data.uniVerify)
+  state.campus.configured = data.campus.configured
+  state.campus.enabled = data.campus.enabled !== false
   Object.assign(state.push, data.push); Object.assign(state.mail, data.mail)
   Object.assign(usage, data.usage || { total: 0, ok: 0, recent: 0 })
   ai.baseUrl = data.ai.baseUrl || ''; ai.model = data.ai.model || ''
@@ -445,7 +443,7 @@ function fill(data) {
   uniVerify.protocol = data.uniVerify.protocol === 'unicloud' ? 'unicloud' : 'gateway'
   uniVerify.verifyUrl = data.uniVerify.verifyUrl || ''; uniVerify.appId = data.uniVerify.appId || ''
   uniVerify.appKey = data.uniVerify.appKey || ''; uniVerify.enabled = data.uniVerify.enabled !== false
-  campus.baseUrl = data.campus.baseUrl || ''; campus.enabled = data.campus.enabled !== false
+  campus.enabled = state.campus.enabled
   push.appId = data.push.appId || ''; push.appKey = data.push.appKey || ''; push.enabled = data.push.enabled !== false
   mail.provider = data.mail.provider || 'smtp'; mail.host = data.mail.host || ''
   mail.port = String(data.mail.port || 465); mail.secure = data.mail.secure !== false
@@ -563,7 +561,7 @@ const payloads = {
     if (clear.uniVerify) body.clear_appSecret = '1'
     return body
   },
-  campus: () => ({ baseUrl: campus.baseUrl.trim(), enabled: campus.enabled ? '1' : '0' }),
+  campus: () => ({ enabled: campus.enabled ? '1' : '0' }),
   push: () => ({
     appId: push.appId.trim(), appKey: push.appKey.trim(), masterSecret: push.masterSecret.trim(),
     enabled: push.enabled ? '1' : '0', clear_masterSecret: clear.push ? '1' : '0'

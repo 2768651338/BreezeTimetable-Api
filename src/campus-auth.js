@@ -8,20 +8,34 @@ const CLIENT = 'yunshu_time_android';
 const REDIRECT = 'com.yunshu.timetable://oauth/callback';
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/;
 
-function provider(env) {
-  if (!env.CAMPUS_API_BASE_URL) throw new HttpError(503, '云枢校园授权服务尚未配置');
+function campusDeployment(env) {
+  if (!env.CAMPUS_API_BASE_URL?.trim()) return { error: '云枢校园授权服务尚未配置' };
   let url;
   let ownOrigin;
   try {
     url = new URL(env.CAMPUS_API_BASE_URL);
     ownOrigin = env.PUBLIC_URL ? new URL(env.PUBLIC_URL).origin : null;
-  }
-  catch { throw new HttpError(503, '云枢校园授权服务配置无效'); }
+  } catch { return { error: '云枢校园授权服务配置无效' }; }
   if (!url.pathname.endsWith('/')) url.pathname += '/';
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.href.length > 255 || url.origin === ownOrigin) {
-    throw new HttpError(503, '云枢校园授权服务必须使用固定的 HTTPS 地址');
+    return { error: '云枢校园授权服务必须使用固定的 HTTPS 地址' };
   }
-  return url.href;
+  return { issuer: url.href };
+}
+
+/** 授权方只来自部署环境；后台只控制开关，不读取历史地址配置。 */
+async function resolveCampusSettings(env, db) {
+  const saved = await db.get('SELECT value FROM app_settings WHERE setting_key = ?', ['campus.enabled']);
+  const enabled = String(saved?.value ?? '1').trim() !== '0';
+  const deployment = campusDeployment(env);
+  return { ...deployment, enabled, configured: enabled && Boolean(deployment.issuer), source: deployment.issuer ? 'environment' : 'none' };
+}
+
+async function requireCampusIssuer(db, env) {
+  const settings = await resolveCampusSettings(env, db);
+  if (!settings.enabled) throw new HttpError(503, '云枢校园授权入口已停用');
+  if (!settings.issuer) throw new HttpError(503, settings.error);
+  return settings.issuer;
 }
 
 function client(form) {
@@ -51,7 +65,7 @@ async function upstream(issuer, route, form) {
 }
 
 async function createCampusRequest(db, form, env, user = null) {
-  const issuer = provider(env);
+  const issuer = await requireCampusIssuer(db, env);
   client(form);
   if (form.code_challenge_method !== 'S256' || !OPAQUE.test(form.code_challenge || '') || !OPAQUE.test(form.state || '')) {
     throw new HttpError(400, '授权参数无效，请重新发起');
@@ -66,12 +80,13 @@ async function createCampusRequest(db, form, env, user = null) {
 }
 
 async function campusStatus(db, env, uid) {
-  const row = await db.get('SELECT created_at FROM external_identities WHERE issuer = ? AND uid = ?', [provider(env), uid]);
+  const issuer = await requireCampusIssuer(db, env);
+  const row = await db.get('SELECT created_at FROM external_identities WHERE issuer = ? AND uid = ?', [issuer, uid]);
   return { bound: Boolean(row) };
 }
 
 async function exchangeCampusAuthorization(db, form, env, user = null) {
-  const issuer = provider(env);
+  const issuer = await requireCampusIssuer(db, env);
   client(form);
   if (!OPAQUE.test(form.request_id || '') || !OPAQUE.test(form.code || '') ||
       typeof form.code_verifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(form.code_verifier)) {
@@ -139,4 +154,4 @@ async function linkCampusIdentity(db, issuer, subject, user = null) {
   }
 }
 
-module.exports = { createCampusRequest, exchangeCampusAuthorization, campusStatus, linkCampusIdentity };
+module.exports = { resolveCampusSettings, createCampusRequest, exchangeCampusAuthorization, campusStatus, linkCampusIdentity };

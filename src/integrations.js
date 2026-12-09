@@ -8,7 +8,9 @@ const { isMailSettingKey, resolveMailSettings } = require('./mail');
 async function request(url, options = {}, timeout = 15000) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:' && process.env.NODE_ENV === 'production') throw new HttpError(503, '第三方服务必须配置 HTTPS');
-  const response = await fetch(parsed, { ...options, signal: AbortSignal.timeout(timeout), redirect: 'error' });
+  const deadline = AbortSignal.timeout(timeout);
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const response = await fetch(parsed, { ...options, signal, redirect: 'error' });
   const content = await response.text();
   if (content.length > 4_000_000) throw new HttpError(502, '第三方响应过大');
   if (!response.ok) throw new HttpError(502, '第三方服务请求失败');
@@ -143,19 +145,6 @@ async function resolveUniVerifySettings(env = process.env, db = null) {
   return settings;
 }
 
-/** 云枢校园授权服务地址。客户端回调地址与 client id 固定，不允许后台改动。 */
-async function resolveCampusSettings(env = process.env, db = null) {
-  const saved = await savedSettings(db, 'campus.');
-  const pick = picker(saved, env);
-  const settings = {
-    baseUrl: pick('campus.baseUrl', 'CAMPUS_API_BASE_URL'),
-    enabled: String(saved['campus.enabled'] || '1').trim() !== '0'
-  };
-  settings.configured = Boolean(settings.enabled && settings.baseUrl);
-  settings.source = saved['campus.baseUrl'] ? 'database' : (env.CAMPUS_API_BASE_URL ? 'environment' : 'none');
-  return settings;
-}
-
 /** 个推（推送）配置。服务端下发尚未实现，这里只做配置存取与后台展示。 */
 async function resolvePushSettings(env = process.env, db = null) {
   const saved = await savedSettings(db, 'push.');
@@ -206,5 +195,5 @@ module.exports = {
   UNIVERIFY_PROTOCOL_URLS,
   AI_SETTING_KEYS, AI_DEFAULT_MAX_INPUT_BYTES, isAiSettingKey, resolveAiSettings,
   isSmsSettingKey, resolveSmsSettings, resolveMailSettings, isMailSettingKey,
-  isIntegrationSettingKey, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings
+  isIntegrationSettingKey, resolveUniVerifySettings, resolvePushSettings
 };

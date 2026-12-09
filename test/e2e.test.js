@@ -47,10 +47,10 @@ async function createIsolatedDatabase(name) {
   auxiliaryDatabases.push(name);
 }
 
-async function call(route, { method = 'GET', token, fields, query, raw, headers = {} } = {}) {
+async function call(route, { method = 'GET', token, fields, query, raw, headers = {}, origin = base } = {}) {
   const suffix = query ? `?${new URLSearchParams(query)}` : '';
   const body = raw === undefined && fields ? new URLSearchParams(fields).toString() : raw;
-  const response = await fetch(`${base}${route}${suffix}`, { method, body,
+  const response = await fetch(`${origin}${route}${suffix}`, { method, body,
     headers: { ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
       ...(token ? { token, Authorization: `Bearer ${token}` } : {}), ...headers } });
   return { status: response.status, body: await response.json() };
@@ -352,6 +352,33 @@ test('AI credentials are masked in admin responses and excluded from the public 
     assert.equal(blocked.status, 413, '超过后台设定上限必须拒绝，不能只依赖 1 MiB 硬上限');
     assert.match(blocked.body.msg, /32 KiB/);
     assert.equal((await call('/timetable/eduAiInfo', { token: owner.token })).body.data.maxInputBytes, 32 * 1024);
+
+    const emptyContent = JSON.stringify({ candidates: [] });
+    const submit = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token,
+      fields: { content: emptyContent, async: '1' } });
+    assert.equal(submit.status, 200);
+    assert.equal(submit.body.data.status, 'processing');
+    const { jobId } = submit.body.data;
+    assert.ok(jobId);
+    const query = { jobId };
+    assert.equal((await call('/timetable/eduAiResult', { query })).status, 401);
+    const other = await call('/timetable/eduAiResult', { token: tokens.other, query });
+    const missing = await call('/timetable/eduAiResult', { token: owner.token, query: { jobId: crypto.randomUUID() } });
+    assert.equal(other.status, 404);
+    assert.deepEqual(other, missing);
+    const deadline = Date.now() + 5000;
+    let result;
+    do {
+      result = await call('/timetable/eduAiResult', { token: owner.token, query });
+      if (result.status !== 200) break;
+      assert.equal(result.body.data.status, 'processing');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    const legacy = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token,
+      fields: { content: emptyContent } });
+    assert.equal(result.status, 400);
+    assert.match(result.body.msg, /课表候选内容为空/);
+    assert.deepEqual(result, legacy);
   } finally {
     await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'ai.%'");
   }
@@ -377,7 +404,7 @@ test('every non-AI settings section answers with parseable JSON', async () => {
       resendSeconds: '60', timeoutMs: '15000', enabled: '1' }),
     save({ section: 'uniVerify', protocol: 'unicloud', verifyUrl: 'https://example.invalid/univerify-login',
       appSecret: 'regression-secret', appId: '', appKey: '', enabled: '1' }),
-    save({ section: 'campus', baseUrl: 'https://example.invalid/campus', enabled: '1' }),
+    save({ section: 'campus', enabled: '1' }),
     save({ section: 'push', appId: 'push-app', appKey: 'push-key', masterSecret: 'regression-secret', enabled: '1' }),
     save({ section: 'mail', provider: 'smtp', host: 'smtp.example.invalid', port: '465', username: 'robot@example.invalid',
       password: 'regression-secret', from: 'robot@example.invalid', fromName: '回归测试', baseUrl: 'https://example.invalid/',
@@ -404,6 +431,70 @@ test('every non-AI settings section answers with parseable JSON', async () => {
 
   await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'sms.%' OR setting_key LIKE 'univerify.%' " +
     "OR setting_key LIKE 'campus.%' OR setting_key LIKE 'push.%' OR setting_key LIKE 'mail.%'");
+});
+
+test('campus settings ignore retired addresses and the switch applies to authorization', async (t) => {
+  const admin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  assert.equal(admin.status, 200);
+  const csrf = admin.body.data.token;
+  const headers = { 'X-Admin-Token': csrf };
+  const { token } = await login('owner', 'correct-horse-battery');
+  const retiredKey = 'campus.baseUrl';
+  const retiredAddress = 'https://legacy-campus.invalid/';
+  const readCampus = async (origin) => {
+    const result = await call('/admin/api/integrations', { origin, headers });
+    assert.equal(result.status, 200);
+    return result.body.data.campus;
+  };
+  const readPublic = async (origin) => {
+    const result = await call('/system/app', { origin, query: { key: 'ebBPeQnm' } });
+    assert.equal(result.status, 200);
+    assert.equal(Object.hasOwn(result.body.data, retiredKey), false);
+    return result.body.data.integrations.campus;
+  };
+  const save = (fields) => call('/admin/api/integrations', { method: 'POST', headers, fields: { section: 'campus', csrf, ...fields } });
+  async function startWith(address) {
+    const instance = await createApp({ env: { ...testEnv, BOOTSTRAP_NAME: '', BOOTSTRAP_PASSWORD: '', CAMPUS_API_BASE_URL: address } });
+    t.after(() => instance.shutdown());
+    await new Promise((resolve) => instance.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${instance.address().port}`;
+  }
+
+  try {
+    // 恢复升级前的真实数据库形态；保留域名只做本地校验，不访问外部授权服务。
+    await db.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES (?, ?, ?)', [retiredKey, retiredAddress, Date.now()]);
+    assert.deepEqual(await readCampus(base), { configured: false, source: 'none', enabled: true });
+    assert.deepEqual(await readPublic(base), { enabled: false });
+    assert.equal((await call('/appAuth/request', { method: 'POST', fields: {} })).status, 503);
+    assert.equal((await save({ baseUrl: 'retired-field' })).status, 400);
+    assert.equal((await save({ baseUrl: 'retired-field', enabled: '1' })).status, 200);
+    assert.equal((await db.get('SELECT value FROM app_settings WHERE setting_key = ?', [retiredKey])).value, retiredAddress);
+
+    const invalid = await startWith('http://campus-integration.invalid/');
+    assert.deepEqual(await readCampus(invalid), { configured: false, source: 'none', enabled: true });
+    assert.deepEqual(await readPublic(invalid), { enabled: false });
+    assert.equal((await call('/account/campus', { origin: invalid, token })).status, 503);
+
+    const valid = await startWith('https://campus-integration.invalid/api');
+    assert.deepEqual(await readCampus(valid), { configured: true, source: 'environment', enabled: true });
+    assert.deepEqual(await readPublic(valid), { enabled: true });
+    assert.equal((await save({ enabled: '0' })).status, 200);
+    assert.deepEqual(await readCampus(valid), { configured: false, source: 'environment', enabled: false });
+    assert.deepEqual(await readPublic(valid), { enabled: false });
+    for (const route of ['/appAuth/request', '/appAuth/token', '/account/campus/request', '/account/campus/bind']) {
+      const blocked = await call(route, { origin: valid, method: 'POST', token, fields: {} });
+      assert.equal(blocked.status, 503, route);
+      assert.match(blocked.body.msg, /已停用/);
+    }
+    assert.equal((await call('/account/campus', { origin: valid, token })).status, 503);
+    assert.equal((await save({ enabled: '1' })).status, 200);
+    assert.deepEqual(await readPublic(valid), { enabled: true });
+    const status = await call('/account/campus', { origin: valid, token });
+    assert.equal(status.status, 200);
+    assert.deepEqual(status.body.data, { bound: false });
+  } finally {
+    await db.run('DELETE FROM app_settings WHERE setting_key IN (?, ?)', [retiredKey, 'campus.enabled']);
+  }
 });
 
 test('SMS settings only validate and update fields used by the selected provider', async () => {
@@ -585,6 +676,67 @@ test('admin UI, separate authentication, configuration and account administratio
   assert.equal((await call('/timetable/importCode', { query: { shareCode: code } })).status, 404);
   assert.equal((await call('/admin/api/logout', { method: 'POST', headers, fields: { csrf: adminToken } })).body.code, 1);
   assert.equal((await call('/admin/api/overview', { headers })).status, 401);
+});
+
+test('admin manages About notices without exposing hidden text or internal settings', async () => {
+  const admin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  assert.equal(admin.status, 200);
+  const csrf = admin.body.data.token;
+  const headers = { 'X-Admin-Token': csrf };
+  const readPublic = async () => {
+    const result = await call('/system/app', { query: { key: 'ebBPeQnm' } });
+    assert.equal(result.status, 200);
+    return result.body.data;
+  };
+  const save = (notices, requestHeaders = headers, csrfValue = csrf) => call('/admin/api/config', {
+    method: 'POST', headers: requestHeaders, fields: {
+      name: '晚风课表', description: '', website: '', logo: '', mail: '', version: '1.0.0', versionCode: '1001',
+      versionIntro: '', androidUrl: '', ...notices, csrf: csrfValue
+    }
+  });
+  const notices = {
+    aboutRecordNumber: '备案流程验证 001', aboutRecordNumberShow: '1',
+    aboutCopyright: '© 晚风课表 2026', aboutCopyrightShow: '1'
+  };
+
+  assert.equal((await readPublic()).aboutRecordNumber, undefined);
+  const ordinaryUser = await login('owner', 'correct-horse-battery');
+  const denied = await save(notices, { 'X-Admin-Token': ordinaryUser.token });
+  assert.equal(denied.status, 401);
+  assert.equal(denied.body.code, 401);
+  const badCsrf = await save(notices, headers, 'wrong');
+  assert.equal(badCsrf.status, 403);
+  assert.equal(badCsrf.body.code, 403);
+  assert.equal((await readPublic()).aboutRecordNumber, undefined);
+
+  assert.equal((await save(notices)).body.code, 1);
+  let publicConfig = await readPublic();
+  for (const [key, value] of Object.entries(notices)) assert.equal(publicConfig[key], value);
+  assert.equal((await save({})).body.code, 1);
+  assert.equal((await readPublic()).aboutCopyright, notices.aboutCopyright);
+
+  for (const invalid of [{ aboutRecordNumberShow: '2' }, { aboutRecordNumber: '备'.repeat(201) }]) {
+    const result = await save({ ...notices, aboutCopyright: '不应写入', ...invalid });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.code, 400);
+  }
+  assert.equal((await readPublic()).aboutCopyright, notices.aboutCopyright);
+
+  assert.equal((await save({ ...notices, aboutRecordNumberShow: '0', aboutCopyright: '  ' })).body.code, 1);
+  const adminConfig = (await call('/admin/api/config', { headers })).body.data;
+  assert.equal(adminConfig.aboutRecordNumber, notices.aboutRecordNumber);
+  assert.equal(adminConfig.aboutRecordNumberShow, '0');
+  assert.equal(adminConfig.aboutCopyright, '');
+  await db.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?)',
+    ['internal.maintenanceNote', 'private', Date.now()]);
+  try {
+    publicConfig = await readPublic();
+    assert.equal(publicConfig.aboutRecordNumber, undefined);
+    assert.equal(publicConfig.aboutCopyright, undefined);
+    assert.equal(publicConfig['internal.maintenanceNote'], undefined);
+  } finally {
+    await db.run('DELETE FROM app_settings WHERE setting_key = ?', ['internal.maintenanceNote']);
+  }
 });
 
 test('dashboard data refresh requires a server-verified admin password and re-imports the schema', async () => {

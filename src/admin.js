@@ -4,7 +4,8 @@ const { hashPassword, verifyPassword, newToken } = require('./auth');
 const { tokenHash, importSchema } = require('./db');
 const { HttpError, text, readBody, ok } = require('./http');
 const { rebrand } = require('./brand');
-const { resolveAiSettings, resolveSmsSettings, resolveUniVerifySettings, resolveCampusSettings, resolvePushSettings, resolveMailSettings, UNIVERIFY_PROTOCOL_URLS } = require('./integrations');
+const { resolveAiSettings, resolveSmsSettings, resolveUniVerifySettings, resolvePushSettings, resolveMailSettings, UNIVERIFY_PROTOCOL_URLS } = require('./integrations');
+const { resolveCampusSettings } = require('./campus-auth');
 const { SMS_PROVIDERS, SMS_PROVIDER_URLS, sendSmsCode } = require('./sms');
 const { MAIL_PROVIDERS, mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
 
@@ -204,13 +205,30 @@ async function handleAdmin(req, res, db, url, env) {
       androidUrl: safeUrl(text(form.androidUrl, 2048, '下载地址')),
       aboutYunshuWebsite: safeUrl(text(form.website, 2048, '官网')), aboutYunshuWebsiteShow: '1'
     };
+    const aboutDisplay = {};
+    for (const [key, label, limit] of [
+      ['aboutRecordNumber', '备案号', 200],
+      ['aboutCopyright', '版权文案', 500]
+    ]) {
+      const showKey = `${key}Show`;
+      // 旧版管理页不会提交这些字段，保留已保存的声明。
+      if (!Object.hasOwn(form, key) && !Object.hasOwn(form, showKey)) continue;
+      const value = text(form[key], limit * 3, label);
+      if (value.length > limit) throw new HttpError(400, `${label}最多 ${limit} 个字符`);
+      if (!['0', '1'].includes(form[showKey])) throw new HttpError(400, `${label}显示设置无效`);
+      config[key] = value;
+      config[showKey] = form[showKey];
+      aboutDisplay[key] = !value ? 'empty' : config[showKey] === '1' ? 'visible' : 'hidden';
+    }
     if (form.mail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.mail)) throw new HttpError(400, '邮箱格式无效');
     if (!/^[1-9]\d{0,8}$/.test(config.versionCode)) throw new HttpError(400, '版本号必须是正整数');
     if (config.androidUrl && !config.androidUrl.startsWith('https://')) throw new HttpError(400, 'Android 下载地址必须使用 HTTPS');
     await db.transaction(async (tx) => {
       for (const [key, value] of Object.entries(config)) await tx.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?) ' +
         'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)', [key, value, Date.now()]);
-    }); ok(res, null); return true;
+    });
+    if (Object.keys(aboutDisplay).length) console.info(`[${new Date().toISOString()}] admin.about.save`, { adminId: admin.id, ...aboutDisplay });
+    ok(res, null); return true;
   }
   if (route === '/admin/api/integrations' && req.method === 'GET') {
     const settings = await resolveAiSettings(env, db);
@@ -245,7 +263,7 @@ async function handleAdmin(req, res, db, url, env) {
         appSecretSet: Boolean(univerify.appSecret),
         appSecretMasked: univerify.appSecret ? maskSecret(univerify.appSecret) : ''
       },
-      campus: { configured: campus.configured, source: campus.source, baseUrl: campus.baseUrl, enabled: campus.enabled },
+      campus: { configured: campus.configured, source: campus.source, enabled: campus.enabled },
       push: {
         configured: push.configured, source: push.source, appId: push.appId, appKey: push.appKey, enabled: push.enabled,
         masterSecretSet: Boolean(push.masterSecret),
@@ -435,12 +453,19 @@ async function saveUniVerifySettings(db, env, form) {
   });
 }
 
-async function saveCampusSettings(db, env, form) {
-  const baseUrl = httpsOnly(text(form.baseUrl, 2048, '云枢校园服务地址'), '云枢校园服务地址');
-  await persistSettings(db, {
-    'campus.baseUrl': baseUrl,
-    'campus.enabled': flag(form, 'enabled', true) ? '1' : '0'
-  });
+async function saveCampusSettings(db, _env, form, adminId) {
+  if (!['0', '1', 'true', 'false'].includes(form.enabled)) {
+    console.warn(`[${new Date().toISOString()}] admin.campus.save`, { adminId, outcome: 'failed', status: 400 });
+    throw new HttpError(400, '云枢校园入口开关无效');
+  }
+  const enabled = flag(form, 'enabled', true);
+  try {
+    await persistSettings(db, { 'campus.enabled': enabled ? '1' : '0' });
+  } catch (error) {
+    console.warn(`[${new Date().toISOString()}] admin.campus.save`, { adminId, enabled, outcome: 'failed', status: 500 });
+    throw error;
+  }
+  console.info(`[${new Date().toISOString()}] admin.campus.save`, { adminId, enabled, outcome: 'saved' });
 }
 
 async function savePushSettings(db, env, form) {

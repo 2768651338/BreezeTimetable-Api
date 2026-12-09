@@ -5,21 +5,30 @@ const crypto = require('node:crypto');
 const { createDatabase, tokenHash } = require('./db');
 const { hashPassword, verifyPassword, issueSession, requireUser } = require('./auth');
 const { HttpError, text, multilineText, safeJson, readBody, ok, fail } = require('./http');
-const { request, sendSms, aiSuggest, verifyUniVerify, isAiSettingKey, resolveAiSettings,
-  isIntegrationSettingKey, resolveSmsSettings, resolveMailSettings, resolveUniVerifySettings,
-  resolveCampusSettings } = require('./integrations');
+const { request, sendSms, aiSuggest, verifyUniVerify, resolveAiSettings,
+  resolveSmsSettings, resolveMailSettings, resolveUniVerifySettings } = require('./integrations');
 const { mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
 const { requestLoginCode, loginWithEmailCode } = require('./email-login');
 const { parseTimetable, PART_LIMIT } = require('./edu-ai');
 const { parseDeterministic } = require('./edu-parse');
 const { handleAdmin } = require('./admin');
 const { APP_NAME, rebrand } = require('./brand');
-const { createCampusRequest, exchangeCampusAuthorization, campusStatus } = require('./campus-auth');
+const { resolveCampusSettings, createCampusRequest, exchangeCampusAuthorization, campusStatus } = require('./campus-auth');
 
 async function appConfig(env, db) {
-  const saved = Object.fromEntries((await db.all('SELECT setting_key, value FROM app_settings')).map((row) => [row.setting_key, row.value]));
-  // 公开接口绝不能带出 AI / 短信 / 邮件等第三方凭据；整表摊开时必须按前缀显式剔除。
-  for (const key of Object.keys(saved)) { if (isIntegrationSettingKey(key)) delete saved[key]; }
+  const publicKeys = [
+    'name', 'description', 'website', 'logo', 'mail', 'version', 'versionCode', 'versionIntro', 'androidUrl',
+    'aboutYunshuWebsite', 'aboutSchoolWebsite', 'aboutSchoolWebsiteShow', 'aboutSocialLinks', 'aboutPartners',
+    'aboutRecordNumber', 'aboutRecordNumberShow', 'aboutCopyright', 'aboutCopyrightShow',
+    'aboutPoliceRecordNumber', 'aboutPoliceRecordNumberShow', 'aboutAlgorithmRecordNumber', 'aboutAlgorithmRecordNumberShow'
+  ];
+  const placeholders = publicKeys.map(() => '?').join(', ');
+  const rows = await db.all(`SELECT setting_key, value FROM app_settings WHERE setting_key IN (${placeholders})`, publicKeys);
+  const saved = Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+  // 管理员可以保留暂不展示的文案，公开接口只返回启用的声明。
+  for (const key of ['aboutRecordNumber', 'aboutCopyright']) {
+    if (!['1', 'true'].includes(saved[`${key}Show`]) || !saved[key]?.trim()) delete saved[key];
+  }
   const [sms, univerify, campus, mail] = await Promise.all([
     resolveSmsSettings(env, db), resolveUniVerifySettings(env, db), resolveCampusSettings(env, db), resolveMailSettings(env, db)
   ]);
@@ -51,6 +60,9 @@ const EDU_AI_HOUR_LIMIT = 10;
 const EDU_AI_DAY_LIMIT = 30;
 const EDU_AI_HOUR_MS = 3600_000;
 const EDU_AI_DAY_MS = 86400_000;
+const EDU_AI_ACTIVE_LIMIT = 4;
+const EDU_AI_RESULT_LIMIT = 128;
+const EDU_AI_RESULT_TTL_MS = 5 * 60_000;
 
 function checkEduAiRate(uid) {
   const now = Date.now();
@@ -210,6 +222,34 @@ async function createApp(options = {}) {
       });
     }
   } catch (error) { if (!options.db) await db.close(); throw error; }
+
+  const eduAiJobs = new Map();
+  const eduAiActive = new Set();
+  const eduAiShutdown = new AbortController();
+  const removeExpiredEduAiJobs = () => {
+    const now = Date.now();
+    for (const [id, job] of eduAiJobs) {
+      if (job.expiresAt <= now) eduAiJobs.delete(id);
+    }
+  };
+
+  async function runEduAi(uid, raw, settings, limits, signal) {
+    const started = Date.now();
+    const stats = { inputBytes: Buffer.byteLength(raw), parts: 1, courses: 0, notices: 0, outcome: 'error' };
+    try {
+      const result = await parseTimetable(raw, { ...settings, request }, limits, signal);
+      Object.assign(stats, { parts: result.attempts, courses: result.courses.length, notices: result.notices.length, outcome: 'ok' });
+      return { courses: result.courses, notices: result.notices };
+    } catch (error) {
+      stats.parts = error?.parts || 1;
+      if (error instanceof HttpError) stats.outcome = String(error.status);
+      throw error;
+    } finally {
+      void recordEduAi(db, uid, { ...stats, durationMs: Date.now() - started }).catch((error) => {
+        console.error('AI 解析审计写入失败：' + (error.code || error.name));
+      });
+    }
+  }
 
   const server = http.createServer({ maxHeaderSize: 16384, requestTimeout: 30000, headersTimeout: 15000 }, async (req, res) => {
     let route;
@@ -392,8 +432,14 @@ async function createApp(options = {}) {
         const settings = await resolveAiSettings(env, db);
         ok(res, { enabled: settings.configured, maxInputBytes: settings.maxInputBytes, maxParts: PART_LIMIT }); return;
       }
+      if (route === '/timetable/eduAiResult' && req.method === 'GET') {
+        removeExpiredEduAiJobs();
+        const job = eduAiJobs.get(url.searchParams.get('jobId'));
+        if (!job || job.owner !== user.uid) throw new HttpError(404, 'AI 解析任务已失效，请重新解析课表');
+        if (job.error) throw job.error;
+        ok(res, job.result ? { status: 'completed', ...job.result } : { status: 'processing' }); return;
+      }
       if (route === '/timetable/parseEduAi' && req.method === 'POST') {
-        const started = Date.now();
         const settings = await resolveAiSettings(env, db);
         if (!settings.configured) throw new HttpError(503, 'AI 服务尚未配置');
         const raw = multilineText(form.content, 1024 * 1024, '课表内容', true);
@@ -411,23 +457,42 @@ async function createApp(options = {}) {
         if (limits.sectionCount !== undefined && (!Number.isInteger(limits.sectionCount) || limits.sectionCount < 1 || limits.sectionCount > 256)) {
           throw new HttpError(400, '本地时间模板节数无效');
         }
-        checkEduAiRate(user.uid);
-        const inputBytes = Buffer.byteLength(raw);
-        let result;
-        try {
-          result = await parseTimetable(raw, { ...settings, request }, limits);
-        } catch (error) {
-          await recordEduAi(db, user.uid, {
-            inputBytes, parts: error?.parts || 1, courses: 0, notices: 0,
-            outcome: error instanceof HttpError ? String(error.status) : 'error', durationMs: Date.now() - started
-          }).catch(() => {});
-          throw error;
+        if (eduAiShutdown.signal.aborted) throw eduAiShutdown.signal.reason;
+        if (eduAiActive.has(user.uid)) throw new HttpError(429, '已有课表解析任务正在处理，请稍后重试');
+        if (eduAiActive.size >= EDU_AI_ACTIVE_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
+        if (form.async === '1') {
+          removeExpiredEduAiJobs();
+          if (eduAiJobs.size >= EDU_AI_RESULT_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
+          checkEduAiRate(user.uid);
+          const jobId = crypto.randomUUID();
+          const job = { owner: user.uid, expiresAt: Infinity, result: null, error: null };
+          eduAiJobs.set(jobId, job);
+          eduAiActive.add(user.uid);
+          ok(res, { status: 'processing', jobId });
+          void runEduAi(user.uid, raw, settings, limits, eduAiShutdown.signal).then((result) => {
+            job.result = result;
+          }, (error) => {
+            job.error = error instanceof HttpError
+              ? new HttpError(error.status, error.message, error.code)
+              : new HttpError(500, 'AI 解析失败，未导入课程，请稍后重试');
+          }).finally(() => {
+            job.expiresAt = Date.now() + EDU_AI_RESULT_TTL_MS;
+            eduAiActive.delete(user.uid);
+          });
+          return;
         }
-        await recordEduAi(db, user.uid, {
-          inputBytes, parts: result.attempts, courses: result.courses.length,
-          notices: result.notices.length, outcome: 'ok', durationMs: Date.now() - started
-        }).catch(() => {});
-        ok(res, { courses: result.courses, notices: result.notices }); return;
+        checkEduAiRate(user.uid);
+        const disconnected = new AbortController();
+        res.once('close', () => {
+          if (!res.writableFinished) disconnected.abort(new HttpError(499, '客户端已断开连接'));
+        });
+        eduAiActive.add(user.uid);
+        try {
+          const signal = AbortSignal.any([eduAiShutdown.signal, disconnected.signal]);
+          ok(res, await runEduAi(user.uid, raw, settings, limits, signal)); return;
+        } finally {
+          eduAiActive.delete(user.uid);
+        }
       }
       throw new HttpError(404, '接口不存在');
     } catch (error) {
@@ -444,10 +509,21 @@ async function createApp(options = {}) {
   const timer = setInterval(() => {
     if (!cleaning) cleaning = cleanup(db).catch((error) => console.error('会话清理失败：' + (error.code || error.name))).finally(() => { cleaning = null; });
   }, 3600000);
+  const eduAiCleanup = setInterval(removeExpiredEduAiJobs, 60_000);
   timer.unref();
-  server.once('close', () => clearInterval(timer));
+  eduAiCleanup.unref();
+  const stopEduAi = () => {
+    clearInterval(eduAiCleanup);
+    eduAiShutdown.abort(new HttpError(503, 'AI 解析服务正在重启，请稍后重试'));
+    eduAiJobs.clear();
+  };
+  server.once('close', () => {
+    clearInterval(timer);
+    stopEduAi();
+  });
   server.shutdown = async () => {
     clearInterval(timer);
+    stopEduAi();
     if (server.listening) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     if (cleaning) await cleaning;
     await db.close();

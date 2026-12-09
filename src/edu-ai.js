@@ -9,9 +9,8 @@ const { toProtocolCourse } = require('./edu-parse');
 const WEEK_MAX = 52;
 const PART_LIMIT = 7;
 const PART_CONCURRENCY = 3;
-const PART_TIMEOUT_MS = 40_000;
+const DEFAULT_PART_TIMEOUT_MS = 40_000;
 const TOTAL_TIMEOUT_MS = 120_000;
-const SELF_REPAIR_LIMIT = 1;
 
 const SYSTEM_PROMPT = [
   '你是教务课表结构化解析器。输入是某个高校教务系统当前学期课表的可见内容，',
@@ -171,18 +170,27 @@ function parseModelJson(content, label) {
   return value;
 }
 
-async function chat(messages, settings, timeoutMs) {
+async function chat(messages, settings, signal) {
+  signal.throwIfAborted();
   const base = String(settings.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const body = await settings.request(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: settings.model,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages
-    })
-  }, timeoutMs);
+  let body;
+  try {
+    body = await settings.request(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: settings.model,
+        temperature: 0,
+        response_format: { type: 'json_object' },
+        messages
+      }),
+      signal
+    }, settings.timeoutMs ?? DEFAULT_PART_TIMEOUT_MS);
+  } catch (error) {
+    if (error?.name === 'TimeoutError') throw new HttpError(504, 'AI 模型响应超时，未导入课程，请稍后重试');
+    if (error instanceof TypeError) throw new HttpError(502, '暂时无法连接 AI 模型，未导入课程，请稍后重试');
+    throw error;
+  }
   const choice = body?.choices?.[0];
   if (!isCompleteChoice(choice)) {
     if (choice && typeof choice.finish_reason === 'string' && choice.finish_reason !== 'stop') {
@@ -210,7 +218,7 @@ const REPAIR_HINT = (error) => [
 ].join('\n');
 
 /** 单次解析：首轮 + 最多一次有界自纠（仍整批成败）。 */
-async function parseOne(part, settings, limits) {
+async function parseOne(part, settings, limits, signal) {
   const label = part.dayIndex === null ? '' : `星期${'一二三四五六日'[part.dayIndex]}`;
   const userContent = part.dayIndex === null
     ? part.content
@@ -219,19 +227,18 @@ async function parseOne(part, settings, limits) {
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: userContent }
   ];
-  let content = await chat(messages, settings, PART_TIMEOUT_MS);
-  let payload = parseModelJson(content, label || 'AI');
+  const content = await chat(messages, settings, signal);
+  const payload = parseModelJson(content, label || 'AI');
   try {
     return { courses: validateCourses(payload, limits), notices: noticesOf(payload) };
   } catch (error) {
     if (!(error instanceof HttpError) || error.status !== 422) throw error;
-    if (SELF_REPAIR_LIMIT < 1) throw error;
     const repair = [
       ...messages,
       { role: 'assistant', content },
       { role: 'user', content: REPAIR_HINT(error) }
     ];
-    const repaired = await chat(repair, settings, PART_TIMEOUT_MS);
+    const repaired = await chat(repair, settings, signal);
     const repairedPayload = parseModelJson(repaired, label || 'AI');
     return { courses: validateCourses(repairedPayload, limits), notices: noticesOf(repairedPayload) };
   }
@@ -246,15 +253,26 @@ function noticesOf(payload) {
 async function mapLimit(items, limit, worker) {
   const results = new Array(items.length);
   let cursor = 0;
+  let failed = false;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (true) {
+    while (!failed) {
       const index = cursor;
       if (index >= items.length) return;
       cursor += 1;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   });
-  await Promise.all(runners);
+  try {
+    await Promise.all(runners);
+  } catch (error) {
+    await Promise.allSettled(runners);
+    throw error;
+  }
   return results;
 }
 
@@ -262,16 +280,24 @@ async function mapLimit(items, limit, worker) {
  * 主编排：候选片段 → 解析 → 校验 → 去重。
  * 分片仅在候选多于一段时启用；默认单段，不承担并发复杂度。
  */
-async function parseTimetable(raw, settings, limits = {}) {
+async function parseTimetable(raw, settings, limits = {}, shutdownSignal) {
   const parts = normalizeEnvelope(raw);
   const started = Date.now();
-  const deadline = started + TOTAL_TIMEOUT_MS;
-  const remaining = () => Math.max(1000, deadline - Date.now());
+  const deadline = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
+  const controller = new AbortController();
+  const signal = AbortSignal.any(shutdownSignal
+    ? [controller.signal, deadline, shutdownSignal]
+    : [controller.signal, deadline]);
   try {
-    const results = parts.length === 1
-      ? [await parseOne(parts[0], settings, limits)]
-      : await mapLimit(parts, PART_CONCURRENCY, async (part) => parseOne(part, settings, limits));
-    if (Date.now() > deadline) throw new HttpError(504, 'AI 解析总耗时超出预算，本批未导入');
+    const results = await mapLimit(parts, PART_CONCURRENCY, async (part) => {
+      try {
+        return await parseOne(part, settings, limits, signal);
+      } catch (error) {
+        controller.abort(error);
+        throw error;
+      }
+    });
+    signal.throwIfAborted();
     const all = [];
     const notices = [];
     for (const result of results) {
@@ -286,8 +312,9 @@ async function parseTimetable(raw, settings, limits = {}) {
     // 内部用扁平 startSection/endSection + 显式周次集合便于校验，
     // 出口必须转成客户端协议 sections:{start,end} 与 weeks:[{start,end}]。
     const protocolCourses = courses.map(toProtocolCourse);
-    return { courses: protocolCourses, notices, attempts: parts.length, durationMs: Date.now() - started, remaining: remaining };
+    return { courses: protocolCourses, notices, attempts: parts.length, durationMs: Date.now() - started };
   } catch (error) {
+    if (deadline.aborted) error = new HttpError(504, 'AI 解析超过等待时限，未导入课程，请稍后重试');
     // 让调用方能在失败审计里记录真实段数，而不是占位值。
     if (error && typeof error === 'object') error.parts = parts.length;
     throw error;
