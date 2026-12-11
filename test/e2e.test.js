@@ -5,13 +5,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const net = require('node:net');
 const { DatabaseSync } = require('node:sqlite');
 const mysql = require('mysql2/promise');
 const { createApp } = require('../src/app');
-const { createDatabase, tokenHash, isSupportedMysqlVersion } = require('../src/db');
-const { hashPassword } = require('../src/auth');
+const { createDatabase, databaseOptions, tokenHash, isSupportedMysqlVersion, reserveCodeSend, finishCodeSend, releaseCodeSend } = require('../src/db');
+const { hashPassword, verifyPasswordAsync } = require('../src/auth');
 const { linkCampusIdentity } = require('../src/campus-auth');
 const { migrate, TABLES } = require('../src/migrate-sqlite');
 
@@ -27,7 +27,8 @@ const testEnv = {
   DB_NAME: 'breeze_e2e_' + process.pid + '_' + crypto.randomBytes(4).toString('hex'),
   DB_POOL_SIZE: '12', ADMIN_PASSWORD: 'migration-test-admin-password-2026',
   PUBLIC_URL: 'http://127.0.0.1:8080/', BOOTSTRAP_NAME: 'owner',
-  BOOTSTRAP_PASSWORD: 'correct-horse-battery', AI_API_KEY: '', UNIVERIFY_VERIFY_URL: '', CAMPUS_API_BASE_URL: ''
+  BOOTSTRAP_PASSWORD: 'correct-horse-battery', AI_API_KEY: '', UNIVERIFY_VERIFY_URL: '', CAMPUS_API_BASE_URL: '',
+  EDU_DISABLED_SCHOOLS: ''
 };
 let adminConnection;
 let db;
@@ -47,14 +48,28 @@ async function createIsolatedDatabase(name) {
   auxiliaryDatabases.push(name);
 }
 
-async function call(route, { method = 'GET', token, fields, query, raw, headers = {}, origin = base } = {}) {
+async function call(route, { method = 'GET', token, fields, query, raw, headers = {}, origin = base, includeHeaders = false } = {}) {
   const suffix = query ? `?${new URLSearchParams(query)}` : '';
   const body = raw === undefined && fields ? new URLSearchParams(fields).toString() : raw;
   const response = await fetch(`${origin}${route}${suffix}`, { method, body,
     headers: { ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
       ...(token ? { token, Authorization: `Bearer ${token}` } : {}), ...headers } });
-  return { status: response.status, body: await response.json() };
+  const result = { status: response.status, body: await response.json() };
+  if (includeHeaders) result.headers = response.headers;
+  return result;
 }
+
+test('API responses carry distinct server-generated request identifiers', async () => {
+  const healthy = await call('/health', { includeHeaders: true });
+  const rejected = await call('/timetable/get', { includeHeaders: true,
+    headers: { 'X-Request-ID': healthy.headers.get('x-request-id') } });
+  assert.equal(healthy.status, 200);
+  assert.equal(rejected.status, 401);
+  const requestId = rejected.headers.get('x-request-id');
+  assert.match(healthy.headers.get('x-request-id'), /^[a-f0-9-]{36}$/);
+  assert.match(requestId, /^[a-f0-9-]{36}$/);
+  assert.notEqual(requestId, healthy.headers.get('x-request-id'));
+});
 
 async function login(name, password) {
   const response = await call('/typechoUsers/userLogin', { method: 'POST', fields: { params: JSON.stringify({ name, password, app: 'timetable' }) } });
@@ -63,6 +78,26 @@ async function login(name, password) {
   assert.ok(response.body.data.token);
   return response.body.data;
 }
+
+test('managed schema startup requires an applied version', async () => {
+  const managedEnv = { ...testEnv, DB_SCHEMA_MANAGED: '1' };
+  const managed = await createDatabase(managedEnv, { bootstrap: false });
+  await managed.close();
+  const existing = await db.get('SELECT version, applied_at FROM schema_versions WHERE version = 2');
+  assert.equal(existing.version, 2);
+  await db.run('UPDATE schema_versions SET version = 1 WHERE version = 2');
+  try {
+    await assert.rejects(createDatabase(managedEnv, { bootstrap: false }), /npm run db:init/);
+    const migrated = await createDatabase(managedEnv, { initialize: true, bootstrap: false });
+    await migrated.close();
+    const reopened = await createDatabase(managedEnv, { bootstrap: false });
+    await reopened.close();
+    assert.ok(await db.get('SELECT version FROM schema_versions WHERE version = 2'));
+  } finally {
+    await db.run('DELETE FROM schema_versions WHERE version = 1');
+    await db.run('INSERT IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)', [existing.version, existing.applied_at]);
+  }
+});
 
 test.before(async () => {
   fs.mkdirSync(taskDir, { recursive: true });
@@ -73,6 +108,15 @@ test.before(async () => {
   server = await createApp({ db, env: testEnv });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
+  const initial = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.data.mustChangePassword, true);
+  const token = initial.body.data.token;
+  const password = crypto.randomBytes(24).toString('hex');
+  const changed = await call('/admin/api/password', { method: 'POST', headers: { 'X-Admin-Token': token },
+    fields: { csrf: token, currentPassword: testEnv.ADMIN_PASSWORD, newPassword: password, confirmPassword: password } });
+  assert.equal(changed.status, 200);
+  testEnv.ADMIN_PASSWORD = password;
 });
 
 test.after(async () => {
@@ -133,6 +177,94 @@ test('password login rejects bad input and creates isolated sessions', async () 
   tokens.other = 'other-session-token-that-is-long-enough';
   const status = await call('/typechoUsers/userStatus', { method: 'POST', token: tokens.owner, fields: { token: tokens.owner } });
   assert.equal(status.body.data.name, 'owner');
+
+  const [secondSession, activeSessionStatus] = await Promise.all([
+    login('owner', 'correct-horse-battery'),
+    call('/typechoUsers/userStatus', { method: 'POST', token: tokens.owner, fields: { token: tokens.owner } }),
+  ]);
+  assert.equal(secondSession.uid, owner.uid);
+  assert.notEqual(secondSession.token, owner.token);
+  assert.equal(activeSessionStatus.status, 200);
+  assert.equal(activeSessionStatus.body.data.name, 'owner');
+});
+
+test('password verification bounds concurrent work and releases capacity', async () => {
+  const password = 'isolated-check-password';
+  const hash = hashPassword(password);
+  const active = Promise.all(Array.from({ length: 4 }, () => verifyPasswordAsync(password, hash)));
+  const outcomes = await Promise.allSettled([active, verifyPasswordAsync(password, hash)]);
+  assert.deepEqual(outcomes[0], { status: 'fulfilled', value: [true, true, true, true] });
+  assert.equal(outcomes[1].status, 'rejected');
+  assert.equal(outcomes[1].reason.status, 503);
+  assert.equal(outcomes[1].reason.retryAfterSeconds, 1);
+  assert.equal(await verifyPasswordAsync('wrong-password', hash), false);
+  assert.equal(await verifyPasswordAsync(password, hash), true);
+});
+
+test('code send reservations coordinate independent database pools and reject stale completion', async () => {
+  const peer = await createDatabase({ ...testEnv, DB_SCHEMA_MANAGED: '1' }, { bootstrap: false });
+  const recipient = `email:${crypto.randomUUID()}@example.test`;
+  const checkCooldown = async () => {};
+  try {
+    const outcomes = await Promise.all([db, peer].map(pool => reserveCodeSend(pool, recipient, 60_000, checkCooldown)));
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    const first = outcomes.find(Boolean);
+    await db.run('UPDATE code_send_reservations SET expires_at = 0 WHERE recipient_hash = ?', [first.recipientHash]);
+    const replacement = await reserveCodeSend(peer, recipient, 60_000, checkCooldown);
+    assert.ok(replacement);
+    await releaseCodeSend(db, first);
+    assert.equal(await reserveCodeSend(db, recipient, 60_000, checkCooldown), null);
+    assert.equal(await finishCodeSend(db, first, () => assert.fail('stale reservation reached write')), false);
+    await assert.rejects(finishCodeSend(peer, replacement, () => { throw new Error('write interrupted'); }), /write interrupted/);
+    assert.equal(await reserveCodeSend(db, recipient, 60_000, checkCooldown), null);
+    assert.equal(await finishCodeSend(peer, replacement, async () => {}), true);
+    const rejected = await reserveCodeSend(db, recipient, 60_000, checkCooldown);
+    assert.ok(rejected);
+    await releaseCodeSend(peer, rejected);
+    assert.equal(await db.get('SELECT reservation_id FROM code_send_reservations WHERE recipient_hash = ?', [first.recipientHash]), null);
+  } finally {
+    await peer.close();
+  }
+});
+
+test('email login and binding commit failed attempts and consume a valid code once', async () => {
+  const account = await login('owner', 'correct-horse-battery');
+  const email = 'lockout-' + crypto.randomBytes(8).toString('hex') + '@example.com';
+  const correct = '418672';
+  const wrong = '719304';
+  const seed = async (purpose) => {
+    await db.run('DELETE FROM email_codes WHERE email = ?', [email]);
+    await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at, purpose) VALUES(?, ?, ?, 0, ?, ?)',
+      [email, tokenHash(correct), Date.now() + 60000, Date.now(), purpose]);
+  };
+  const submit = (route, code, token) => call(route, { method: 'POST', token, fields: { email, code } });
+  const loginRoute = '/typechoUsers/emailLogin';
+  const bindRoute = '/account/email/bind';
+  try {
+    for (const [purpose, route] of [['login', loginRoute], ['bind', bindRoute]]) {
+      await seed(purpose);
+      for (let attempts = 1; attempts <= 5; attempts++) {
+        assert.equal((await submit(route, wrong, account.token)).status, 403);
+        assert.equal((await db.get('SELECT attempts FROM email_codes WHERE email = ?', [email])).attempts, attempts);
+      }
+      assert.equal((await submit(route, correct, account.token)).status, 403);
+      assert.equal(await db.get('SELECT uid FROM user_emails WHERE email = ?', [email]), null);
+    }
+    await seed('bind');
+    assert.equal((await submit(loginRoute, correct)).status, 403);
+    assert.equal((await db.get('SELECT attempts FROM email_codes WHERE email = ?', [email])).attempts, 0);
+    assert.equal((await submit(bindRoute, correct, account.token)).status, 200);
+    assert.equal((await submit(bindRoute, correct, account.token)).status, 403);
+
+    await seed('login');
+    assert.equal((await submit(bindRoute, correct, account.token)).status, 403);
+    const results = await Promise.all([submit(loginRoute, correct), submit(loginRoute, correct)]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 403]);
+    assert.equal(results.find((result) => result.status === 200).body.data.uid, account.uid);
+  } finally {
+    await db.run('DELETE FROM email_codes WHERE email = ?', [email]);
+    await db.run('DELETE FROM user_emails WHERE email = ?', [email]);
+  }
 });
 
 test('backup, restore, optimistic conflict and forced overwrite', async () => {
@@ -150,21 +282,86 @@ test('backup, restore, optimistic conflict and forced overwrite', async () => {
   const restored = await call('/timetable/get', { token: tokens.owner });
   assert.equal(JSON.parse(restored.body.data.data).allTimetables[1][0][0].name, '线性代数');
   assert.equal(restored.body.data.updated, overwrite.body.updatedAt);
+  const history = await call('/timetable/history', { token: tokens.owner });
+  assert.deepEqual(history.body.data.map((entry) => entry.updated), [first.body.updatedAt]);
+  const query = { version: first.body.updatedAt };
+  const previous = await call('/timetable/get', { token: tokens.owner, query });
+  assert.equal(JSON.parse(previous.body.data.data).allTimetables[1][0][0].name, '高等数学');
+  assert.equal((await call('/timetable/get', { token: tokens.other, query })).status, 404);
+  assert.deepEqual((await call('/timetable/history', { token: tokens.other })).body.data, []);
+  let version = overwrite.body.updatedAt;
+  for (let write = 0; write < 5; write++) {
+    const response = await call('/timetable/sync', { method: 'POST', token: tokens.owner,
+      fields: { params: payload('线性代数'), baseUpdatedAt: String(version) } });
+    assert.equal(response.status, 200);
+    version = response.body.updatedAt;
+  }
+  assert.equal((await call('/timetable/history', { token: tokens.owner })).body.data.length, 5);
+  assert.equal((await call('/timetable/get', { token: tokens.owner, query })).status, 404);
 });
 
-test('cross-account data isolation and classmates aggregation', async () => {
+test('cloud backups stay private and classmates statistics are unavailable', async () => {
   const other = await call('/timetable/get', { token: tokens.other });
   assert.equal(other.status, 404);
   const classmates = await call('/timetable/classmates', { token: tokens.other,
     query: { courseName: '线性代数', sectionLabel: '第1-2节', teacher: '张老师' } });
-  assert.equal(classmates.body.data.count, 1);
+  assert.deepEqual(classmates.body.data, { available: false, count: null, countText: '' });
   const own = await call('/timetable/classmates', { token: tokens.owner,
     query: { courseName: '线性代数', sectionLabel: '第1-2节', teacher: '张老师' } });
-  assert.equal(own.body.data.count, 0);
+  assert.deepEqual(own.body.data, classmates.body.data);
   const anonymous = await call('/timetable/classmates', { query: { courseName: '线性代数', sectionLabel: '第1节', teacher: '张老师' } });
-  assert.equal(anonymous.body.data.count, 0);
+  assert.equal(anonymous.status, 401);
   const anonymousRange = await call('/timetable/classmates', { query: { courseName: '线性代数', sectionLabel: '第1-2节', teacher: '张老师' } });
-  assert.equal(anonymousRange.body.data.count, 1);
+  assert.equal(anonymousRange.status, 401);
+});
+
+test('account export includes only the authenticated profile and current backup', async () => {
+  assert.equal((await call('/account/export')).status, 401);
+  const backup = await call('/timetable/get', { token: tokens.owner });
+  const own = await call('/account/export', { token: tokens.owner, includeHeaders: true });
+  assert.equal(own.status, 200);
+  assert.equal(own.headers.get('cache-control'), 'no-store');
+  assert.equal(own.body.data.version, 1);
+  assert.equal(own.body.data.profile.name, 'owner');
+  assert.deepEqual(Object.keys(own.body.data.profile).sort(), ['createdAt', 'name', 'phone', 'uid']);
+  assert.deepEqual(own.body.data.timetable, backup.body.data);
+  const history = await call('/timetable/history', { token: tokens.owner });
+  assert.equal(history.status, 200);
+  assert.ok(history.body.data.length > 0);
+  assert.deepEqual(own.body.data.timetableHistory.map(({ updated, expiresAt }) => ({ updated, expiresAt })), history.body.data);
+  for (const version of own.body.data.timetableHistory) {
+    const historical = await call('/timetable/get', { token: tokens.owner, query: { version: version.updated } });
+    assert.equal(historical.status, 200);
+    assert.equal(version.data, historical.body.data.data);
+  }
+  const other = await call('/account/export', { token: tokens.other, query: { uid: own.body.data.profile.uid } });
+  assert.equal(other.status, 200);
+  assert.notEqual(other.body.data.profile.uid, own.body.data.profile.uid);
+  assert.equal(other.body.data.timetable, null);
+  assert.deepEqual(other.body.data.timetableHistory, []);
+  assert.deepEqual(other.body.data.campusBindings, []);
+});
+
+test('concurrent account export and backup return a consistent version history', async () => {
+  const token = tokens.owner;
+  const before = (await call('/timetable/get', { token })).body.data;
+  const [exported, updated] = await Promise.all([
+    call('/account/export', { token }),
+    call('/timetable/sync', { method: 'POST', token, fields: { params: payload('导出期间更新'), baseUpdatedAt: before.updated } })
+  ]);
+  assert.equal(exported.status, 200);
+  assert.equal(updated.status, 200);
+  const after = (await call('/timetable/get', { token })).body.data;
+  const { timetable, timetableHistory } = exported.body.data;
+  assert.ok(after.updated > before.updated);
+  assert.ok(timetableHistory.every((entry) => entry.updated < timetable.updated));
+  if (timetable.updated === before.updated) {
+    assert.deepEqual(timetable, before);
+  } else {
+    assert.deepEqual(timetable, after);
+    assert.equal(timetableHistory[0].updated, before.updated);
+    assert.equal(timetableHistory[0].data, before.data);
+  }
 });
 
 test('simultaneous writes against one base version allow one commit and report one conflict', async () => {
@@ -189,7 +386,35 @@ test('share creation is public, import is exact, and accounts cannot read each o
   assert.equal((await call('/timetable/importCode', { query: { shareCode: 'bad' } })).status, 400);
 });
 
+test('authenticated shares can only be listed and revoked by their owner', async () => {
+  const token = tokens.owner;
+  const fields = { params: payload('本人分享'), format: 'long' };
+  assert.equal((await call('/timetable/shareCode', { method: 'POST', fields })).status, 401);
+  const created = await call('/timetable/shareCode', { method: 'POST', token, fields });
+  assert.equal(created.status, 200);
+  const { shareCode, expiresAt } = created.body.data;
+  assert.match(shareCode, /^[A-F0-9]{32}$/);
+  assert.ok(expiresAt > Date.now());
+  const list = (token) => call('/timetable/shares', { token });
+  const revoke = (token) => call('/timetable/shares/revoke', { method: 'POST', token, fields: { shareCode } });
+  assert.equal((await list()).status, 401);
+  assert.ok((await list(token)).body.data.rows.some((row) => row.code === shareCode && !Object.hasOwn(row, 'payload')));
+  assert.ok(!(await list(tokens.other)).body.data.rows.some((row) => row.code === shareCode));
+  const exported = (await call('/account/export', { token })).body.data.shares;
+  assert.ok(exported.some((row) => Number(row.expiresAt) === Number(expiresAt)));
+  assert.ok(exported.every((row) => Object.keys(row).sort().join(',') === 'createdAt,expiresAt'));
+  assert.deepEqual((await call('/account/export', { token: tokens.other })).body.data.shares, []);
+  assert.equal((await revoke(tokens.other)).status, 404);
+  assert.equal((await call('/timetable/importCode', { query: { shareCode } })).status, 200);
+  assert.equal((await revoke(token)).status, 200);
+  assert.equal((await call('/timetable/importCode', { query: { shareCode } })).status, 404);
+});
+
 test('push binding supports rotation, unbinding and logout', async () => {
+  const second = await login('owner', 'correct-horse-battery');
+  const secondBinding = await call('/typechoUsers/setClientId', { method: 'POST', token: second.token,
+    fields: { clientId: 'cid-second' } });
+  assert.equal(secondBinding.body.code, 1);
   const bound = await call('/typechoUsers/setClientId', { method: 'POST', token: tokens.owner,
     fields: { token: tokens.owner, clientId: 'cid-owner', previousClientId: '', pushDisplayVersion: '2', appType: 'timetable' } });
   assert.equal(bound.body.pushAppType, 'timetable');
@@ -201,8 +426,25 @@ test('push binding supports rotation, unbinding and logout', async () => {
   assert.equal(unbound.body.code, 1);
   const logout = await call('/typechoUsers/signOut', { method: 'POST', token: tokens.owner, fields: { token: tokens.owner, appType: 'timetable' } });
   assert.equal(logout.body.code, 1);
+  const remaining = await db.all("SELECT client_id FROM push_bindings WHERE app_type = 'timetable' ORDER BY client_id");
+  assert.deepEqual(remaining.map((row) => row.client_id), ['cid-second']);
   assert.equal((await call('/timetable/get', { token: tokens.owner })).status, 401);
   assert.equal((await call('/typechoUsers/signOut', { method: 'POST', token: tokens.owner, fields: { token: tokens.owner } })).status, 401);
+  const third = await login('owner', 'correct-horse-battery');
+  const otherBinding = await call('/typechoUsers/setClientId', { method: 'POST', token: tokens.other,
+    fields: { clientId: 'cid-other' } });
+  assert.equal(otherBinding.body.code, 1);
+  const signOutAll = (token) => call('/typechoUsers/signOutAll', { method: 'POST', token, fields: {} });
+  assert.equal((await signOutAll(tokens.owner)).status, 401);
+  assert.equal((await signOutAll(second.token)).body.code, 1);
+  assert.equal((await call('/timetable/get', { token: second.token })).status, 401);
+  assert.equal((await call('/timetable/get', { token: third.token })).status, 401);
+  assert.equal((await call('/account/export', { token: third.token })).status, 401);
+  assert.deepEqual(await db.all("SELECT client_id FROM push_bindings WHERE client_id = 'cid-second'"), []);
+  assert.equal((await call('/typechoUsers/userStatus', { method: 'POST', token: tokens.other, fields: {} })).body.code, 1);
+  assert.deepEqual((await db.all("SELECT client_id FROM push_bindings WHERE client_id = 'cid-other'")).map((row) => row.client_id), ['cid-other']);
+  assert.equal((await call('/typechoUsers/setClientId', { method: 'POST', token: tokens.other,
+    fields: { clientId: '' } })).body.code, 1);
 });
 
 test('malformed requests and unconfigured external integrations fail explicitly', async () => {
@@ -214,7 +456,7 @@ test('malformed requests and unconfigured external integrations fail explicitly'
   assert.equal((await call('/timetable/sync', { method: 'POST', token: fresh.token, fields: { params: '{}', baseUpdatedAt: '-1' } })).status, 400);
   assert.equal((await call('/sms/sendCode', { method: 'POST', fields: { phone: '+8613800000000' } })).status, 503);
   assert.equal((await call('/typechoUsers/phoneLogin', { method: 'POST', fields: { phone: '+8613800000000', code: '123456' } })).status, 403);
-  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: '<table></table>' } })).status, 503);
+  assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: '<table></table>' } })).status, 422);
   assert.equal((await call('/typechoUsers/univerifyLogin', { method: 'POST', fields: { access_token: 'a', openid: 'b' } })).status, 503);
   assert.equal((await call('/appAuth/request', { method: 'POST', fields: {} })).status, 503);
   assert.equal((await call('/appAuth/token', { method: 'POST', fields: {} })).status, 503);
@@ -233,6 +475,10 @@ test('timetable AI parsing stays unconfigured, rejects bad input and never leaks
   const multiline = '周次   星期一   星期二\n\n第一大节(1-2)\n\t软件质量保证与测试 \n  老师:周加全讲师;时间:1-10周[1-3节];地点:科教楼';
   const aiOk = await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: multiline } });
   assert.equal(aiOk.status, 503, '多行内容必须通过控制符校验，只因未配置 AI 返回 503');
+  const courseTitle = await call('/gpt/aiSuggest', {
+    method: 'POST', token: fresh.token, fields: { scene: 'timetable', context: '<软件质量保证与测试>\n' + multiline }
+  });
+  assert.equal(courseTitle.status, 503, '中文课程名称的尖括号应作为文本保留');
 
   // 安全边界不能因放行多行而削弱
   assert.equal((await call('/gpt/aiSuggest', { method: 'POST', token: fresh.token, fields: { token: fresh.token, scene: 'timetable', context: 'abc\u0000def' } })).status, 400);
@@ -249,6 +495,7 @@ test('timetable AI parsing stays unconfigured, rejects bad input and never leaks
   assert.equal(info.body.data.enabled, false);
   assert.ok(Number.isInteger(info.body.data.maxInputBytes) && info.body.data.maxInputBytes >= 32 * 1024);
   assert.ok(Number.isInteger(info.body.data.maxParts) && info.body.data.maxParts >= 1);
+  assert.equal(info.body.data.courseProtocolVersion, 1);
   assert.equal((await call('/timetable/eduAiInfo')).status, 401);
   // 能力探测接口不得暴露 provider 与密钥
   const infoText = JSON.stringify(info.body);
@@ -272,6 +519,31 @@ test('adapted schools parse deterministically on the server and reject non-timet
   const parsed = await call('/timetable/parseEdu', { method: 'POST', token: fresh.token, fields: { token: fresh.token, schoolId: 'gxstnu', html: qz } });
   assert.equal(parsed.status, 200, 'gxstnu 方式一必须能解析，旧实现直接 400 该学校请在客户端内直接解析');
   assert.equal(parsed.body.data.system, 'qz');
+  const unsupported = await call('/timetable/parseEdu', {
+    method: 'POST', token: fresh.token, fields: { schoolId: 'unsupported-school', html: qz }
+  });
+  assert.equal(unsupported.status, 422);
+  assert.match(unsupported.body.msg, /AI 课表导入入口/);
+  const defaultCapabilities = await call('/timetable/eduAiInfo', { token: fresh.token });
+  assert.equal(defaultCapabilities.status, 200);
+  assert.deepEqual(defaultCapabilities.body.data.disabledSchoolIds, []);
+  const peer = await createApp({ env: { ...testEnv, EDU_DISABLED_SCHOOLS: 'gxstnu' } });
+  try {
+    await new Promise((resolve) => peer.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${peer.address().port}`;
+    const options = { origin, method: 'POST', token: fresh.token };
+    const capabilities = await call('/timetable/eduAiInfo', { origin, token: fresh.token, includeHeaders: true });
+    assert.equal(capabilities.status, 200);
+    assert.equal(capabilities.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(capabilities.body.data.disabledSchoolIds, ['gxstnu']);
+    const disabled = await call('/timetable/parseEdu', { ...options, fields: { schoolId: 'gxstnu', html: qz } });
+    assert.equal(disabled.status, 410);
+    assert.match(disabled.body.msg, /已停用/);
+    const enabled = await call('/timetable/parseEdu', { ...options, fields: { schoolId: 'auto', html: qz } });
+    assert.deepEqual(enabled, parsed);
+  } finally {
+    await peer.shutdown();
+  }
   const courses = parsed.body.data.courses;
   assert.equal(courses.length, 3);
   const byName = Object.fromEntries(courses.map((c) => [c.courseName, c]));
@@ -303,7 +575,7 @@ test('adapted schools parse deterministically on the server and reject non-timet
 });
 
 test('AI credentials are masked in admin responses and excluded from the public config', async () => {
-  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: process.env.TEST_ADMIN_PASSWORD || 'migration-test-admin-password-2026' } });
+  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
   const adminToken = adminLogin.body.data.token;
   const headers = { 'X-Admin-Token': adminToken };
   const secretValue = 'sk-integration-must-never-leak-9876';
@@ -354,12 +626,34 @@ test('AI credentials are masked in admin responses and excluded from the public 
     assert.equal((await call('/timetable/eduAiInfo', { token: owner.token })).body.data.maxInputBytes, 32 * 1024);
 
     const emptyContent = JSON.stringify({ candidates: [] });
-    const submit = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token,
-      fields: { content: emptyContent, async: '1' } });
+    const requestId = crypto.randomUUID();
+    const unsupported = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token,
+      fields: { content: emptyContent, async: '1', requestId, courseProtocolVersion: '2' } });
+    assert.equal(unsupported.status, 400);
+    assert.match(unsupported.body.msg, /不支持该课表解析协议版本/);
+    const submit = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token, includeHeaders: true,
+      fields: { content: emptyContent, async: '1', requestId, courseProtocolVersion: '1' } });
     assert.equal(submit.status, 200);
     assert.equal(submit.body.data.status, 'processing');
     const { jobId } = submit.body.data;
     assert.ok(jobId);
+    const current = await call('/timetable/eduAiCurrent', { token: owner.token, includeHeaders: true });
+    assert.equal(current.status, 200);
+    assert.equal(current.headers.get('cache-control'), 'no-store');
+    assert.equal(current.body.data.jobId, jobId);
+    assert.equal((await call('/timetable/eduAiCurrent')).status, 401);
+    assert.equal((await call('/timetable/eduAiCurrent', { token: tokens.other })).body.data, null);
+    const retry = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token, includeHeaders: true,
+      fields: { content: emptyContent, async: '1', requestId } });
+    assert.equal(retry.body.data.jobId, jobId);
+    const submissionTrace = submit.headers.get('x-request-id');
+    const retryTrace = retry.headers.get('x-request-id');
+    assert.match(submissionTrace, /^[a-f0-9-]{36}$/);
+    assert.match(retryTrace, /^[a-f0-9-]{36}$/);
+    assert.notEqual(submissionTrace, retryTrace);
+    const conflict = await call('/timetable/parseEduAi', { method: 'POST', token: owner.token,
+      fields: { content: emptyContent, async: '1', requestId, maxWeek: '16' } });
+    assert.equal(conflict.status, 409);
     const query = { jobId };
     assert.equal((await call('/timetable/eduAiResult', { query })).status, 401);
     const other = await call('/timetable/eduAiResult', { token: tokens.other, query });
@@ -379,6 +673,67 @@ test('AI credentials are masked in admin responses and excluded from the public 
     assert.equal(result.status, 400);
     assert.match(result.body.msg, /课表候选内容为空/);
     assert.deepEqual(result, legacy);
+    const peer = await createApp({ env: testEnv });
+    try {
+      await new Promise((resolve) => peer.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${peer.address().port}`;
+      assert.deepEqual(await call('/timetable/eduAiResult', { origin, token: owner.token, query }), result);
+      assert.deepEqual((await call('/timetable/eduAiCurrent', { origin, token: owner.token })).body.data, { jobId, status: 'failed' });
+      assert.deepEqual(await call('/timetable/eduAiResult', { origin, token: tokens.other, query }), missing);
+      const replay = await call('/timetable/parseEduAi', { origin, method: 'POST', token: owner.token,
+        fields: { content: emptyContent, async: '1', requestId } });
+      assert.deepEqual(replay.body.data, { jobId, status: 'failed' });
+      const retry = await call('/timetable/parseEduAi', { origin, method: 'POST', token: owner.token,
+        fields: { content: emptyContent, async: '1', requestId: crypto.randomUUID() } });
+      assert.equal(retry.status, 200);
+      assert.equal(retry.body.data.status, 'processing');
+      assert.notEqual(retry.body.data.jobId, jobId);
+      // Seed persisted state for the lease boundary independently of the model worker.
+      const interruptedId = crypto.randomUUID();
+      const now = Date.now();
+      await db.run('INSERT INTO edu_ai_jobs (id, uid, request_hash, created_at, lease_until, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [interruptedId, owner.uid, '0'.repeat(64), now + 1, now + 60_000, now + 120_000]);
+      try {
+        const ownerOptions = { origin, token: owner.token };
+        const resultOptions = { ...ownerOptions, query: { jobId: interruptedId } };
+        assert.deepEqual((await call('/timetable/eduAiCurrent', ownerOptions)).body.data,
+          { jobId: interruptedId, status: 'processing' });
+        const processing = await call('/timetable/eduAiResult', resultOptions);
+        assert.equal(processing.status, 200);
+        assert.deepEqual(processing.body.data, { status: 'processing' });
+
+        await db.run('UPDATE edu_ai_jobs SET lease_until = ? WHERE id = ?', [Date.now() - 1, interruptedId]);
+        assert.deepEqual((await call('/timetable/eduAiCurrent', ownerOptions)).body.data,
+          { jobId: interruptedId, status: 'failed' });
+        const interrupted = await call('/timetable/eduAiResult', resultOptions);
+        assert.equal(interrupted.status, 503);
+        assert.match(interrupted.body.msg, /已中断.*重新解析/);
+        await db.run('UPDATE edu_ai_jobs SET expires_at = ? WHERE id = ?', [Date.now() - 1, interruptedId]);
+        assert.deepEqual(await call('/timetable/eduAiResult', resultOptions), missing);
+        const latest = await call('/timetable/eduAiCurrent', ownerOptions);
+        assert.equal(latest.status, 200);
+        assert.equal(latest.body.data.jobId, retry.body.data.jobId);
+        const replayAfterExpiry = await call('/timetable/parseEduAi', { ...ownerOptions, method: 'POST',
+          fields: { content: emptyContent, async: '1', requestId } });
+        assert.equal(replayAfterExpiry.status, 200);
+        assert.deepEqual(replayAfterExpiry.body.data, { jobId, status: 'failed' });
+        assert.equal((await db.get('SELECT COUNT(*) AS total FROM edu_ai_jobs WHERE id = ?', [interruptedId])).total, 0);
+        if (process.env.TEST_EDU_AI_CLEANUP_TIMER === '1') {
+          await db.run('INSERT INTO edu_ai_jobs (id, uid, request_hash, created_at, lease_until, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [interruptedId, owner.uid, '0'.repeat(64), now - 450_001, now - 300_001, now - 1]);
+          const cleanupDeadline = Date.now() + 70_000;
+          while (await db.get('SELECT id FROM edu_ai_jobs WHERE id = ?', [interruptedId])) {
+            assert.ok(Date.now() < cleanupDeadline, '定时清理应删除过期任务');
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+          assert.ok(await db.get('SELECT id FROM edu_ai_jobs WHERE id = ?', [jobId]), '定时清理应保留未到期任务');
+        }
+      } finally {
+        await db.run('DELETE FROM edu_ai_jobs WHERE id = ?', [interruptedId]);
+      }
+    } finally {
+      await peer.shutdown();
+    }
   } finally {
     await db.run("DELETE FROM app_settings WHERE setting_key LIKE 'ai.%'");
   }
@@ -393,7 +748,7 @@ test('AI credentials are masked in admin responses and excluded from the public 
  * 这里逐个分段断言响应能被解析且 code === 1，避免再退化成裸 200。
  */
 test('every non-AI settings section answers with parseable JSON', async () => {
-  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: process.env.TEST_ADMIN_PASSWORD || 'migration-test-admin-password-2026' } });
+  const adminLogin = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
   const adminToken = adminLogin.body.data.token;
   const headers = { 'X-Admin-Token': adminToken };
   const save = async (fields) => call('/admin/api/integrations', { method: 'POST', headers, fields: { ...fields, csrf: adminToken } });
@@ -576,6 +931,13 @@ test('real MySQL identity resolution: independent accounts, repeat login, bindin
   const linked = await linkCampusIdentity(db, issuer, 'explicit-owner-binding', localSession);
   assert.equal(linked.created, false);
   assert.equal(linked.user.id, owner.uid);
+  const exported = await call('/account/export', { token: owner.token });
+  assert.equal(exported.status, 200);
+  const binding = await db.get('SELECT created_at AS createdAt FROM external_identities WHERE issuer = ? AND uid = ?', [issuer, owner.uid]);
+  assert.deepEqual(exported.body.data.campusBindings, [{ issuer, createdAt: binding.createdAt }]);
+  const unrelatedExport = await call('/account/export', { token: tokens.other });
+  assert.equal(unrelatedExport.status, 200);
+  assert.deepEqual(unrelatedExport.body.data.campusBindings, []);
   assert.equal((await linkCampusIdentity(db, issuer, 'explicit-owner-binding')).user.id, owner.uid);
   assert.equal((await linkCampusIdentity(db, issuer, 'explicit-owner-binding', localSession)).bound, true);
   await assert.rejects(linkCampusIdentity(db, issuer, '1', localSession), (error) => error.status === 409);
@@ -648,17 +1010,27 @@ test('admin UI, separate authentication, configuration and account administratio
   assert.equal((await fetch(`${base}/admin/`, { redirect: 'manual' })).status, 308);
   assert.equal((await call('/admin/api/overview')).status, 401);
   assert.equal((await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: 'wrong' } })).status, 403);
+  const loginFields = { name: 'admin', password: testEnv.ADMIN_PASSWORD };
+  assert.equal((await call('/admin/api/login', { method: 'POST', fields: loginFields,
+    headers: { Origin: 'https://outside.example', 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  assert.equal((await call('/admin/api/login', { method: 'POST', fields: loginFields,
+    headers: { Origin: 'null' } })).status, 403);
   assert.equal((await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } })).body.code, 1);
-  const loginResponse = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  const loginResponse = await call('/admin/api/login', { method: 'POST', fields: loginFields,
+    headers: { Origin: base, 'Sec-Fetch-Site': 'same-origin' } });
   const adminToken = loginResponse.body.data.token;
   assert.ok(adminToken);
   const headers = { 'X-Admin-Token': adminToken };
   const overview = await call('/admin/api/overview', { headers });
   assert.equal(overview.body.data.users, 2);
   assert.equal(overview.body.data.backups, 1);
+  assert.equal(overview.body.data.schemaManaged, false);
   const users = await call('/admin/api/users', { headers, query: { q: 'owner', page: 1 } });
   assert.equal(users.body.data.rows.length, 1);
   const uid = users.body.data.rows[0].id;
+  assert.equal((await call('/admin/api/users/update', { method: 'POST',
+    headers: { ...headers, Origin: 'https://outside.example' }, fields: { uid, disabled: '1', csrf: adminToken } })).status, 403);
+  assert.equal((await call('/admin/api/users', { headers, query: { q: 'owner' } })).body.data.rows[0].disabled, 0);
   assert.equal((await call('/admin/api/users/update', { method: 'POST', headers, fields: { uid, disabled: '1', csrf: 'wrong' } })).status, 403);
   assert.equal((await call('/admin/api/overview', { headers: { 'X-Admin-Token': tokens.other } })).status, 401);
   const config = { name: '晚风课表', description: '管理后台配置验证', website: 'https://example.com/', logo: '', mail: 'admin@example.com', version: '1.0.1', versionCode: '1002', versionIntro: '管理后台', androidUrl: 'https://example.com/app.apk' };
@@ -667,10 +1039,54 @@ test('admin UI, separate authentication, configuration and account administratio
   assert.equal(remoteConfig.body.data.versionCode, 1002);
   assert.equal(remoteConfig.body.data.description, '管理后台配置验证');
   const fresh = await login('owner', 'correct-horse-battery');
-  assert.equal((await call('/admin/api/users/update', { method: 'POST', headers, fields: { uid, disabled: '1', csrf: adminToken } })).body.code, 1);
+  for (const fields of [{}, { password: 'incorrect' }]) {
+    assert.equal((await call('/admin/api/users/update', { method: 'POST', headers,
+      fields: { uid, disabled: '1', csrf: adminToken, ...fields } })).status, 403);
+    assert.equal((await call('/timetable/get', { token: fresh.token })).status, 200);
+  }
+  assert.equal((await call('/admin/api/users/update', { method: 'POST', headers,
+    fields: { uid, disabled: '1', csrf: adminToken, password: testEnv.ADMIN_PASSWORD } })).body.code, 1);
   assert.equal((await call('/timetable/get', { token: fresh.token })).status, 401);
-  assert.equal((await call('/admin/api/users/update', { method: 'POST', headers, fields: { uid, disabled: '0', csrf: adminToken } })).body.code, 1);
+  assert.equal((await call('/admin/api/users/update', { method: 'POST', headers,
+    fields: { uid, disabled: '0', csrf: adminToken, password: testEnv.ADMIN_PASSWORD } })).body.code, 1);
   const shares = await call('/admin/api/shares', { headers });
+  assert.equal(shares.status, 200);
+  for (const [endpoint, cursor, insert] of [
+    ['shares', 'code', async (i, at) => {
+      const code = (i + 1).toString(16).toUpperCase().padStart(32, 'A');
+      await db.run('INSERT INTO shares (code, payload, expires_at, created_at) VALUES (?, ?, ?, ?)',
+        [code, '{}', at + 60000, at]);
+    }],
+    ['backups', 'uid', async (i, at) => {
+      const user = await db.run('INSERT INTO users (name, created_at) VALUES (?, ?)', [`page-test-${i}`, at]);
+      await db.run('INSERT INTO timetables (uid, payload, updated_at) VALUES (?, ?, ?)', [user.insertId, '{}', at]);
+    }]
+  ]) {
+    const at = Date.now() + 10000;
+    try {
+      for (let i = 0; i < 52; i++) await insert(i, at);
+      const first = await call(`/admin/api/${endpoint}`, { headers });
+      assert.equal(first.body.data.rows.length, 50);
+      const next = await call(`/admin/api/${endpoint}`, { headers, query: first.body.data.next });
+      assert.equal(next.status, 200);
+      const keys = [...first.body.data.rows, ...next.body.data.rows].map((row) => row[cursor]);
+      assert.ok(keys.length >= 52);
+      assert.equal(new Set(keys).size, keys.length);
+      if (endpoint === 'backups') {
+        const firstUsers = await call('/admin/api/users', { headers, query: { q: 'page-test-', before: '' } });
+        assert.equal(firstUsers.body.data.rows.length, 30);
+        const secondUsers = await call('/admin/api/users', { headers,
+          query: { q: 'page-test-', before: firstUsers.body.data.next } });
+        assert.equal(secondUsers.body.data.rows.length, 22);
+        assert.equal(secondUsers.body.data.next, null);
+        assert.ok(secondUsers.body.data.rows.every((row) => row.id < firstUsers.body.data.next));
+      }
+      assert.equal((await call(`/admin/api/${endpoint}`, { headers, query: { before: 'invalid' } })).status, 400);
+    } finally {
+      await db.run('DELETE FROM shares WHERE created_at = ?', [at]);
+      await db.run('DELETE FROM users WHERE created_at = ? AND name LIKE ?', [at, 'page-test-%']);
+    }
+  }
   const code = shares.body.data.rows[0].code;
   assert.equal((await call('/admin/api/shares/revoke', { method: 'POST', headers, fields: { code, csrf: adminToken } })).body.code, 1);
   assert.equal((await call('/timetable/importCode', { query: { shareCode: code } })).status, 404);
@@ -734,8 +1150,204 @@ test('admin manages About notices without exposing hidden text or internal setti
     assert.equal(publicConfig.aboutRecordNumber, undefined);
     assert.equal(publicConfig.aboutCopyright, undefined);
     assert.equal(publicConfig['internal.maintenanceNote'], undefined);
+    const settings = await call('/admin/api/config', { headers });
+    assert.equal(settings.status, 200);
+    assert.equal(settings.body.data['internal.maintenanceNote'], undefined);
   } finally {
     await db.run('DELETE FROM app_settings WHERE setting_key = ?', ['internal.maintenanceNote']);
+  }
+});
+
+test('AI integration settings preserve the stored key unless explicitly changed', async () => {
+  const login = await call('/admin/api/login', {
+    method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD }
+  });
+  assert.equal(login.status, 200);
+  const token = login.body.data.token;
+  const headers = { 'x-admin-token': token };
+  const save = (fields) => call('/admin/api/integrations', {
+    method: 'POST', headers, fields: { csrf: token, baseUrl: '', model: 'integration-test', ...fields }
+  });
+  assert.equal((await save({ apiKey: 'isolated-credential-value' })).body.data.configured, true);
+  try {
+    assert.equal((await save({ model: 'integration-test-updated' })).body.data.configured, true);
+    const result = await call('/admin/api/config', { headers });
+    assert.equal(result.body.data.aiApiKeySet, true);
+    assert.equal(result.body.data['ai.apiKey'], undefined);
+    assert.equal((await save({ clearApiKey: '1' })).body.data.configured, false);
+    assert.equal(await db.get('SELECT value FROM app_settings WHERE setting_key = ?', ['ai.apiKey']), null);
+
+    const instance = await createApp({ env: { ...testEnv, AI_API_KEY: 'isolated-environment-credential', GETUI_MASTER_SECRET: 'isolated-push-credential' } });
+    try {
+      await new Promise((resolve) => instance.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${instance.address().port}`;
+      const saveWithEnvironment = (fields) => call('/admin/api/integrations', {
+        method: 'POST', origin, headers, fields: { csrf: token, baseUrl: '', model: 'integration-test', ...fields }
+      });
+      for (const fields of [{}, { apiKey: 'isolated-database-override' }, { clearApiKey: '1' }]) {
+        const saved = await saveWithEnvironment(fields);
+        assert.equal(saved.status, 200);
+        assert.equal(saved.body.data.configured, true);
+        const row = await db.get('SELECT value FROM app_settings WHERE setting_key = ?', ['ai.apiKey']);
+        assert.equal(row?.value, fields.apiKey);
+        const settings = await call('/admin/api/integrations', { origin, headers });
+        assert.equal(settings.status, 200);
+        assert.equal(settings.body.data.ai.source, fields.apiKey ? 'database' : 'environment');
+      }
+      const pushRow = await db.get('SELECT value, updated_at FROM app_settings WHERE setting_key = ?', ['push.masterSecret']);
+      const savePush = () => call('/admin/api/integrations', {
+        method: 'POST', origin, headers,
+        fields: { csrf: token, section: 'push', appId: 'push-app', appKey: 'push-key', masterSecret: '' }
+      });
+      assert.equal((await savePush()).status, 200);
+      assert.deepEqual(await db.get('SELECT value, updated_at FROM app_settings WHERE setting_key = ?', ['push.masterSecret']), pushRow);
+      await db.run('DELETE FROM app_settings WHERE setting_key = ?', ['push.masterSecret']);
+      try {
+        assert.equal((await savePush()).status, 200);
+        assert.equal(await db.get('SELECT value FROM app_settings WHERE setting_key = ?', ['push.masterSecret']), null);
+      } finally {
+        if (pushRow) {
+          await db.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?) ' +
+            'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)',
+          ['push.masterSecret', pushRow.value, pushRow.updated_at]);
+        }
+      }
+    } finally {
+      await instance.shutdown();
+    }
+  } finally {
+    await db.run("DELETE FROM app_settings WHERE setting_key IN ('ai.apiKey', 'ai.baseUrl', 'ai.model', 'ai.timeoutMs', 'ai.maxInputBytes', 'ai.enabled')");
+  }
+});
+
+test('integration credential migration preserves settings and encrypts new HTTP writes', async () => {
+  const DB_NAME = 'breeze_secret_' + crypto.randomBytes(8).toString('hex');
+  await createIsolatedDatabase(DB_NAME);
+  const legacyEnv = { ...testEnv, DB_NAME, SETTINGS_ENCRYPTION_KEY: '' };
+  const env = { ...legacyEnv, SETTINGS_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex') };
+  const database = await createDatabase(legacyEnv, { initialize: true });
+  const legacyKey = crypto.randomBytes(24).toString('hex');
+  const replacement = crypto.randomBytes(24).toString('hex');
+  const row = () => database.get('SELECT value, updated_at FROM app_settings WHERE setting_key = ?', ['ai.apiKey']);
+  let instance;
+  try {
+    await database.run('INSERT INTO app_settings(setting_key, value, updated_at) VALUES(?, ?, ?)', ['ai.apiKey', legacyKey, 42]);
+    instance = await createApp({ env });
+    await new Promise((resolve) => instance.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${instance.address().port}`;
+    const migrated = await row();
+    assert.match(migrated.value, /^breeze-secret:v1:/);
+    assert.equal(Number(migrated.updated_at), 42);
+    const login = await call('/admin/api/login', { method: 'POST', origin, fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+    assert.equal(login.status, 200);
+    const token = login.body.data.token;
+    const headers = { 'x-admin-token': token };
+    if (login.body.data.mustChangePassword) {
+      const newPassword = crypto.randomBytes(24).toString('hex');
+      assert.equal((await call('/admin/api/password', { method: 'POST', origin, headers, fields: {
+        csrf: token, currentPassword: testEnv.ADMIN_PASSWORD, newPassword, confirmPassword: newPassword
+      } })).status, 200);
+    }
+    const config = await call('/admin/api/config', { origin, headers });
+    assert.equal(config.status, 200);
+    assert.ok(config.body.data.aiApiKeyMasked.endsWith(legacyKey.slice(-4)));
+    assert.equal(JSON.stringify(config.body).includes(legacyKey), false);
+    assert.equal((await call('/admin/api/integrations', { method: 'POST', origin, headers, fields: {
+      csrf: token, baseUrl: '', model: 'encryption-test', apiKey: replacement
+    } })).status, 200);
+    const replaced = await row();
+    assert.match(replaced.value, /^breeze-secret:v1:/);
+    assert.notEqual(replaced.value, migrated.value);
+    const integrationForms = [
+      ['sms.appSecret', { section: 'sms', provider: 'unicloud', baseUrl: '', appSecret: replacement }],
+      ['univerify.appSecret', { section: 'uniVerify', protocol: 'unicloud', verifyUrl: '', appId: '', appKey: '', appSecret: replacement }],
+      ['push.masterSecret', { section: 'push', appId: 'push-app', appKey: 'push-key', masterSecret: replacement }],
+      ['mail.password', { section: 'mail', provider: 'smtp', host: '', username: '', fromName: '', baseUrl: '', password: replacement }]
+    ];
+    for (const [key, fields] of integrationForms) {
+      const saved = await call('/admin/api/integrations', { method: 'POST', origin, headers, fields: { csrf: token, ...fields } });
+      assert.equal(saved.status, 200, `${key}: ${saved.body.msg || ''}`);
+      const stored = await database.get('SELECT value FROM app_settings WHERE setting_key = ?', [key]);
+      assert.match(stored.value, /^breeze-secret:v1:/, key);
+    }
+    const integrations = await call('/admin/api/integrations', { origin, headers });
+    assert.equal(integrations.status, 200);
+    assert.equal(JSON.stringify(integrations.body).includes(replacement), false);
+    await assert.rejects(createDatabase(legacyEnv), /读取已加密凭据需要/);
+    await assert.rejects(createDatabase({ ...env, SETTINGS_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex') }), /无法解密集成凭据/);
+    const restarted = await createDatabase(env);
+    await restarted.close();
+    assert.deepEqual(await row(), replaced);
+  } finally {
+    if (instance) await instance.shutdown();
+    await database.close();
+  }
+});
+
+test('admin browser session uses an HttpOnly cookie and separate write proof', async () => {
+  const session = await call('/admin/api/login', { method: 'POST', includeHeaders: true, fields: {
+    name: 'admin', password: testEnv.ADMIN_PASSWORD, sessionMode: 'cookie'
+  } });
+  assert.equal(session.status, 200);
+  assert.equal(session.body.data.token, undefined);
+  const setCookie = session.headers.get('set-cookie');
+  assert.match(setCookie, /; HttpOnly; SameSite=Strict/);
+  const cookie = setCookie.split(';')[0];
+  const headers = { Cookie: cookie };
+  const restored = await call('/admin/api/session', { headers });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.data.csrf, session.body.data.csrf);
+  assert.equal((await call('/admin/api/logout', { method: 'POST', headers, fields: { csrf: cookie.split('=')[1] } })).status, 403);
+  const logout = await call('/admin/api/logout', { method: 'POST', headers, includeHeaders: true, fields: { csrf: restored.body.data.csrf } });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
+  assert.equal((await call('/admin/api/session', { headers })).status, 401);
+});
+
+test('administrative roles constrain existing sessions by current database permissions', async () => {
+  const name = 'role-test-' + crypto.randomBytes(6).toString('hex');
+  const password = crypto.randomBytes(24).toString('hex');
+  const owner = await call('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: testEnv.ADMIN_PASSWORD } });
+  assert.equal(owner.status, 200);
+  const ownerToken = owner.body.data.token;
+  const create = (fields) => call('/admin/api/admins/create', { method: 'POST', headers: { 'X-Admin-Token': ownerToken }, fields: {
+    name, role: 'viewer', initialPassword: password, currentPassword: testEnv.ADMIN_PASSWORD, csrf: ownerToken, ...fields
+  } });
+  assert.equal((await create({ currentPassword: '' })).status, 403);
+  assert.equal((await create({ role: 'owner' })).status, 400);
+  const created = await create();
+  assert.equal(created.status, 200);
+  const accountId = created.body.data.id;
+  assert.ok(accountId);
+  try {
+    assert.equal((await create()).status, 409);
+    const signedIn = await call('/admin/api/login', { method: 'POST', fields: { name, password } });
+    assert.equal(signedIn.status, 200);
+    const token = signedIn.body.data.token;
+    const headers = { 'X-Admin-Token': token };
+    const read = (path) => call('/admin/api/' + path, { headers });
+    assert.equal(signedIn.body.data.mustChangePassword, true);
+    assert.equal((await read('overview')).status, 403);
+    const newPassword = crypto.randomBytes(24).toString('hex');
+    assert.equal((await call('/admin/api/password', { method: 'POST', headers, fields: {
+      currentPassword: password, newPassword, confirmPassword: newPassword, csrf: token
+    } })).status, 200);
+    assert.equal((await read('overview')).status, 200);
+    assert.equal((await call('/admin/api/admins/create', { method: 'POST', headers, fields: { csrf: token } })).status, 403);
+    assert.equal((await read('users')).status, 403);
+    const before = await db.get('SELECT disabled FROM users WHERE id = 1');
+    assert.equal((await call('/admin/api/users/update', { method: 'POST', headers,
+      fields: { uid: '1', disabled: before.disabled ? '0' : '1', csrf: token } })).status, 403);
+    assert.deepEqual(await db.get('SELECT disabled FROM users WHERE id = 1'), before);
+    await db.run('UPDATE admins SET role = ? WHERE id = ?', ['operator', accountId]);
+    assert.equal((await read('users')).status, 200);
+    assert.equal((await read('integrations')).status, 403);
+    await db.run('UPDATE admins SET role = ? WHERE id = ?', ['integrations', accountId]);
+    assert.equal((await read('integrations')).status, 200);
+    assert.equal((await read('users')).status, 403);
+    assert.equal((await read('config')).status, 403);
+  } finally {
+    await db.run('DELETE FROM admins WHERE id = ?', [accountId]);
   }
 });
 
@@ -775,7 +1387,21 @@ test('default admin password is enforced until changed and invalidates other adm
   await createIsolatedDatabase(databaseName);
   const defaultEnv = { ...testEnv, NODE_ENV: 'production', DB_NAME: databaseName };
   delete defaultEnv.ADMIN_PASSWORD;
-  const defaultDb = await createDatabase(defaultEnv, { initialize: true });
+  await assert.rejects(() => createDatabase(defaultEnv, { initialize: true }), /必须设置独立生成/);
+  const legacyDb = await createDatabase(defaultEnv, { bootstrap: false });
+  const legacyToken = crypto.randomBytes(24).toString('hex');
+  try {
+    await legacyDb.run('ALTER TABLE admins DROP COLUMN role, DROP COLUMN must_change_password');
+    await legacyDb.run('ALTER TABLE shares MODIFY COLUMN code CHAR(6) CHARACTER SET ascii COLLATE ascii_bin NOT NULL');
+    await legacyDb.run('INSERT INTO shares(code, payload, expires_at, created_at) VALUES(?, ?, ?, ?)',
+      ['ABCDEF', payload('旧口令'), Date.now() + 3600000, Date.now()]);
+    const legacy = await legacyDb.run('INSERT INTO admins(name, password_hash, created_at) VALUES(?, ?, ?)', ['admin', hashPassword('123456'), Date.now()]);
+    await legacyDb.run('INSERT INTO admin_sessions(token_hash, admin_id, expires_at, created_at) VALUES(?, ?, ?, ?)',
+      [tokenHash(legacyToken), legacy.insertId, Date.now() + 60000, Date.now()]);
+  } finally { await legacyDb.close(); }
+  await assert.rejects(() => createDatabase(defaultEnv), /必须设置独立生成/);
+  const initialPassword = crypto.randomBytes(24).toString('hex');
+  const defaultDb = await createDatabase({ ...defaultEnv, ADMIN_PASSWORD: initialPassword });
   const defaultServer = await createApp({ db: defaultDb, env: defaultEnv });
   await new Promise((resolve) => defaultServer.listen(0, '127.0.0.1', resolve));
   const defaultBase = 'http://127.0.0.1:' + defaultServer.address().port;
@@ -786,20 +1412,34 @@ test('default admin password is enforced until changed and invalidates other adm
     return { status: response.status, body: await response.json() };
   };
   try {
+    const migratedAdmin = await defaultDb.get('SELECT id, role, must_change_password, password_hash FROM admins WHERE name = ?', ['admin']);
+    const oldShare = await request('/timetable/importCode?shareCode=ABCDEF');
+    assert.equal(oldShare.status, 200);
+    assert.equal(oldShare.body.data.data, payload('旧口令'));
+    const codeColumn = await defaultDb.get("SELECT CHARACTER_MAXIMUM_LENGTH AS max_length FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shares' AND COLUMN_NAME = 'code'");
+    assert.equal(Number(codeColumn.max_length), 32);
+    assert.equal(migratedAdmin.role, 'owner');
+    assert.equal(migratedAdmin.must_change_password, 1);
+    const restarted = await createDatabase(defaultEnv);
+    try {
+      assert.deepEqual(await restarted.get('SELECT id, role, must_change_password, password_hash FROM admins WHERE name = ?', ['admin']), migratedAdmin);
+    } finally { await restarted.close(); }
+    assert.equal((await request('/admin/api/overview', { token: legacyToken })).status, 401);
+    assert.equal((await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: '123456' } })).status, 403);
     assert.equal((await request('/admin/api/password', { method: 'POST', fields: { currentPassword: '123456', newPassword: 'new-admin-password-2026', confirmPassword: 'new-admin-password-2026' } })).status, 401);
     assert.equal((await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: 'wrong' } })).status, 403);
-    const firstLogin = await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: '123456' } });
+    const firstLogin = await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: initialPassword } });
     assert.equal(firstLogin.body.data.mustChangePassword, true);
     const firstToken = firstLogin.body.data.token;
-    const secondLogin = await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: '123456' } });
+    const secondLogin = await request('/admin/api/login', { method: 'POST', fields: { name: 'admin', password: initialPassword } });
     const secondToken = secondLogin.body.data.token;
     assert.equal((await request('/admin/api/overview', { token: firstToken })).status, 403);
     assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: '123456', newPassword: 'new-admin-password-2026', confirmPassword: 'new-admin-password-2026', csrf: 'wrong' } })).status, 403);
     assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: 'wrong', newPassword: 'new-admin-password-2026', confirmPassword: 'new-admin-password-2026' } })).status, 403);
-    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: '123456', newPassword: 'short', confirmPassword: 'short' } })).status, 400);
-    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: '123456', newPassword: 'new-admin-password-2026', confirmPassword: 'other-admin-password-2026' } })).status, 400);
-    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: '123456', newPassword: '123456', confirmPassword: '123456' } })).status, 400);
-    const changed = await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: '123456', newPassword: 'new-admin-password-2026', confirmPassword: 'new-admin-password-2026' } });
+    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: initialPassword, newPassword: 'short', confirmPassword: 'short' } })).status, 400);
+    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: initialPassword, newPassword: 'new-admin-password-2026', confirmPassword: 'other-admin-password-2026' } })).status, 400);
+    assert.equal((await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: initialPassword, newPassword: initialPassword, confirmPassword: initialPassword } })).status, 400);
+    const changed = await request('/admin/api/password', { method: 'POST', token: firstToken, fields: { currentPassword: initialPassword, newPassword: 'new-admin-password-2026', confirmPassword: 'new-admin-password-2026' } });
     assert.equal(changed.status, 200);
     assert.equal((await request('/admin/api/overview', { token: firstToken })).status, 200);
     assert.equal((await request('/admin/api/overview', { token: secondToken })).status, 401);
@@ -899,6 +1539,20 @@ test('SQLite migration preserves source data and refuses a non-empty MySQL targe
   }
 });
 
+test('share import applies a bounded request budget and sends retry guidance', async () => {
+  const created = await call('/timetable/shareCode', { method: 'POST', fields: { params: payload() } });
+  const query = { shareCode: created.body.data.shareCode };
+  let response;
+  for (let request = 0; request <= 60; request++) {
+    response = await call('/timetable/importCode', { query, includeHeaders: true });
+    if (response.status === 429) break;
+    assert.equal(response.status, 200);
+  }
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get('retry-after')) > 0);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+});
+
 test('production database init and API survive removal of bootstrap secrets and process restart', async () => {
   const databaseName = 'breeze_runtime_' + process.pid + '_' + crypto.randomBytes(4).toString('hex');
   await createIsolatedDatabase(databaseName);
@@ -953,6 +1607,24 @@ test('production database init and API survive removal of bootstrap secrets and 
     await new Promise((resolve) => portProbe.close(resolve));
     childEnv.PORT = String(port);
     await startService();
+    await stopService();
+
+    const legacyPushTable = databaseName + '.push_bindings';
+    await adminConnection.query('DROP TABLE ' + legacyPushTable);
+    await adminConnection.query(`CREATE TABLE ${legacyPushTable} (
+      uid INT UNSIGNED NOT NULL,
+      client_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      app_type VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      updated_at BIGINT UNSIGNED NOT NULL,
+      PRIMARY KEY (uid, app_type), UNIQUE KEY push_client_unique (client_id),
+      CONSTRAINT push_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB`);
+    const [legacyInsert] = await adminConnection.query(`INSERT INTO ${legacyPushTable} (uid, client_id, app_type, updated_at)
+      SELECT id, 'legacy-runtime-device', 'timetable', ? FROM ${databaseName}.users WHERE name = ?`,
+    [Date.now(), childEnv.BOOTSTRAP_NAME]);
+
+    assert.equal(legacyInsert.affectedRows, 1);
+    await startService();
     const adminLogin = await fetch('http://127.0.0.1:' + port + '/admin/api/login', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ name: 'admin', password: childEnv.ADMIN_PASSWORD })
@@ -964,22 +1636,83 @@ test('production database init and API survive removal of bootstrap secrets and 
     });
     assert.equal(userLogin.status, 200);
     const userToken = (await userLogin.json()).data.token;
+    const [legacyBindings] = await adminConnection.query(`SELECT client_id, session_hash FROM ${legacyPushTable}`);
+    assert.deepEqual(legacyBindings, [{ client_id: 'legacy-runtime-device', session_hash: null }]);
+    const claimedBinding = await call('/typechoUsers/setClientId', { origin: 'http://127.0.0.1:' + port,
+      method: 'POST', token: userToken, fields: { clientId: 'legacy-runtime-device' } });
+    assert.equal(claimedBinding.status, 200);
+    const [claimedBindings] = await adminConnection.query(`SELECT session_hash FROM ${legacyPushTable}`);
+    assert.match(claimedBindings[0].session_hash, /^[a-f0-9]{64}$/);
     const savedTimetable = await fetch('http://127.0.0.1:' + port + '/timetable/sync', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', token: userToken },
       body: new URLSearchParams({ params: JSON.stringify({ allTimetables: { 1: [[{ name: '进程重启保留课程', teacher: '验证教师' }]] } }) })
     });
     assert.equal(savedTimetable.status, 200);
 
+    const auditTable = databaseName + '.edu_ai_log';
+    const expiredAt = Date.now() - 32 * 86400000;
+    const recentAt = Date.now() - 86400000;
+    for (const at of [expiredAt, recentAt]) {
+      const [inserted] = await adminConnection.query(`INSERT INTO ${auditTable}
+        (uid, created_at, input_bytes, parts, courses, notices, outcome, duration_ms)
+        SELECT id, ?, 0, 0, 0, 0, 'ok', 0 FROM ${databaseName}.users WHERE name = ?`,
+      [at, childEnv.BOOTSTRAP_NAME]);
+      assert.equal(inserted.affectedRows, 1);
+    }
+    childEnv.EDU_AI_LOG_RETENTION_DAYS = '30';
+
     delete childEnv.ADMIN_PASSWORD;
     delete childEnv.BOOTSTRAP_NAME;
     delete childEnv.BOOTSTRAP_PASSWORD;
     await stopService();
+    await adminConnection.query(`DELETE FROM ${databaseName}.schema_versions WHERE version = 2`);
+    await adminConnection.query(`ALTER TABLE ${databaseName}.timetables DROP KEY timetable_admin_order`);
+    await adminConnection.query(`ALTER TABLE ${databaseName}.shares DROP KEY shares_admin_order`);
+    await adminConnection.query(`REVOKE ALTER ON ${databaseName}.* FROM 'breeze_test_app'@'127.0.0.1'`);
+    await assert.rejects(createDatabase(childEnv, { initialize: true, bootstrap: false }),
+      { code: 'ER_TABLEACCESS_DENIED_ERROR' });
+    const [incomplete] = await adminConnection.query(`SELECT version FROM ${databaseName}.schema_versions`);
+    assert.deepEqual(incomplete, []);
+    await adminConnection.query(`GRANT ALTER ON ${databaseName}.* TO 'breeze_test_app'@'127.0.0.1'`);
+    const retried = await createDatabase(childEnv, { initialize: true, bootstrap: false });
+    await retried.close();
+    const [restoredIndex] = await adminConnection.query(`SHOW INDEX FROM ${databaseName}.timetables WHERE Key_name = 'timetable_admin_order'`);
+    const [restoredShareIndex] = await adminConnection.query(`SHOW INDEX FROM ${databaseName}.shares WHERE Key_name = 'shares_admin_order'`);
+    for (const [index, expected] of [
+      [restoredIndex, ['updated_at', 'uid']],
+      [restoredShareIndex, ['created_at', 'code']]
+    ]) {
+      assert.deepEqual(index.sort((a, b) => a.Seq_in_index - b.Seq_in_index).map(row => row.Column_name), expected);
+    }
+    await adminConnection.query(`REVOKE ALL PRIVILEGES ON ${databaseName}.* FROM 'breeze_test_app'@'127.0.0.1'`);
+    await adminConnection.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${databaseName}.* TO 'breeze_test_app'@'127.0.0.1'`);
+    const restricted = await mysql.createConnection({ ...databaseOptions(childEnv) });
+    try {
+      await assert.rejects(restricted.query('CREATE TABLE ddl_permission_probe (id INT)'),
+        { code: 'ER_TABLEACCESS_DENIED_ERROR' });
+    } finally {
+      await restricted.end();
+    }
+    childEnv.DB_SCHEMA_MANAGED = '1';
+    if (process.env.TEST_MYSQL_BIN) childEnv.SETTINGS_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
     await startService();
     const persistedAdmin = await fetch('http://127.0.0.1:' + port + '/admin/api/login', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ name: 'admin', password: 'runtime-admin-password-2026-long' })
     });
     assert.equal(persistedAdmin.status, 200);
+    const managedAdminToken = (await persistedAdmin.json()).data.token;
+    const changedPassword = await fetch('http://127.0.0.1:' + port + '/admin/api/password', {
+      method: 'POST', headers: { 'X-Admin-Token': managedAdminToken, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: managedAdminToken, currentPassword: 'runtime-admin-password-2026-long',
+        newPassword: 'runtime-admin-replacement-2026-long', confirmPassword: 'runtime-admin-replacement-2026-long' })
+    });
+    assert.equal(changedPassword.status, 200);
+    const managedOverview = await fetch('http://127.0.0.1:' + port + '/admin/api/overview', {
+      headers: { 'X-Admin-Token': managedAdminToken }
+    });
+    assert.equal(managedOverview.status, 200);
+    assert.equal((await managedOverview.json()).data.schemaManaged, true);
     const persistedUser = await fetch('http://127.0.0.1:' + port + '/typechoUsers/userLogin', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ params: JSON.stringify({ name: 'runtime-owner', password: 'runtime-user-password-2026-long' }) })
@@ -988,7 +1721,90 @@ test('production database init and API survive removal of bootstrap secrets and 
     const persistedToken = (await persistedUser.json()).data.token;
     const persistedTimetable = await fetch('http://127.0.0.1:' + port + '/timetable/get', { headers: { token: persistedToken } });
     assert.equal(persistedTimetable.status, 200);
-    assert.match(persistedTimetable.body ? JSON.stringify(await persistedTimetable.json()) : '', /进程重启保留课程/);
+    let expectedTimetable = await persistedTimetable.json();
+    assert.match(JSON.stringify(expectedTimetable), /进程重启保留课程/);
+    const mysqlBin = process.env.TEST_MYSQL_BIN;
+    if (mysqlBin) {
+      const recoveryName = `${databaseName}_restore`;
+      await createIsolatedDatabase(recoveryName);
+      const cliEnv = { ...process.env, MYSQL_PWD: childEnv.DB_PASSWORD };
+      const cliArgs = ['--no-defaults', '-h', childEnv.DB_HOST, '-P', childEnv.DB_PORT, '-u', childEnv.DB_USER];
+      const suffix = process.platform === 'win32' ? '.exe' : '';
+      try {
+        const exportOptions = { origin: 'http://127.0.0.1:' + port, token: persistedToken };
+        const apiKey = crypto.randomBytes(24).toString('hex');
+        const adminOptions = { origin: exportOptions.origin, headers: { 'x-admin-token': managedAdminToken } };
+        const savedConfig = await call('/admin/api/integrations', { ...adminOptions, method: 'POST',
+          fields: { csrf: managedAdminToken, baseUrl: '', model: 'restore-verification', apiKey } });
+        assert.equal(savedConfig.status, 200);
+        const originalConfig = await call('/admin/api/config', adminOptions);
+        assert.equal(originalConfig.status, 200);
+        assert.ok(originalConfig.body.data.aiApiKeyMasked.endsWith(apiKey.slice(-4)));
+        const previousTimetable = expectedTimetable.data;
+        const updated = await call('/timetable/sync', { ...exportOptions, method: 'POST',
+          fields: { params: payload('恢复演练的新课表'), baseUpdatedAt: String(previousTimetable.updated) } });
+        assert.equal(updated.status, 200);
+        const currentTimetable = await call('/timetable/get', exportOptions);
+        assert.equal(currentTimetable.status, 200);
+        expectedTimetable = currentTimetable.body;
+        assert.match(expectedTimetable.data.data, /恢复演练的新课表/);
+        const originalExport = await call('/account/export', exportOptions);
+        assert.equal(originalExport.status, 200);
+        assert.deepEqual(originalExport.body.data.timetable, expectedTimetable.data);
+        assert.deepEqual(originalExport.body.data.timetableHistory.map(({ data, updated }) => ({ data, updated })), [previousTimetable]);
+        const dump = execFileSync(path.join(mysqlBin, `mysqldump${suffix}`),
+          [...cliArgs, '--single-transaction', '--skip-lock-tables', '--no-tablespaces', '--set-gtid-purged=OFF', databaseName], { env: cliEnv });
+        assert.ok(dump.includes('breeze-secret:v1:'));
+        assert.equal(dump.includes(apiKey), false);
+        execFileSync(path.join(mysqlBin, `mysql${suffix}`), [...cliArgs, recoveryName], { input: dump, env: cliEnv });
+        await stopService();
+        childEnv.DB_NAME = recoveryName;
+        await startService();
+        const restoredConfig = await call('/admin/api/config', adminOptions);
+        assert.equal(restoredConfig.status, 200);
+        assert.equal(restoredConfig.body.data.aiApiKeyMasked, originalConfig.body.data.aiApiKeyMasked);
+        assert.equal(JSON.stringify(restoredConfig.body).includes(apiKey), false);
+        const recovered = await call('/timetable/get', { origin: 'http://127.0.0.1:' + port, token: persistedToken });
+        assert.equal(recovered.status, 200);
+        assert.deepEqual(recovered.body, expectedTimetable);
+        const recoveredExport = await call('/account/export', exportOptions);
+        assert.equal(recoveredExport.status, 200);
+        assert.deepEqual(recoveredExport.body.data, {
+          ...originalExport.body.data,
+          exportedAt: recoveredExport.body.data.exportedAt,
+        });
+        const postRestoreSync = await call('/timetable/sync', { ...exportOptions, method: 'POST',
+          fields: { params: payload('恢复后同步课程'), baseUpdatedAt: String(recovered.body.data.updated) } });
+        assert.equal(postRestoreSync.status, 200);
+        const postRestoreExport = await call('/account/export', exportOptions);
+        assert.equal(postRestoreExport.status, 200);
+        assert.match(postRestoreExport.body.data.timetable.data, /恢复后同步课程/);
+        assert.deepEqual(postRestoreExport.body.data.timetableHistory.map(({ data, updated }) => ({ data, updated })),
+          [recovered.body.data, previousTimetable]);
+        const staleSync = await call('/timetable/sync', { ...exportOptions, method: 'POST',
+          fields: { params: previousTimetable.data, baseUpdatedAt: String(previousTimetable.updated) } });
+        assert.equal(staleSync.status, 409);
+        assert.equal(staleSync.body.cloudUpdatedAt, postRestoreExport.body.data.timetable.updated);
+        const afterConflict = await call('/account/export', exportOptions);
+        assert.equal(afterConflict.status, 200);
+        assert.deepEqual(afterConflict.body.data.timetable, postRestoreExport.body.data.timetable);
+        assert.deepEqual(afterConflict.body.data.timetableHistory, postRestoreExport.body.data.timetableHistory);
+      } finally {
+        await stopService();
+        childEnv.DB_NAME = databaseName;
+        await adminConnection.query('DROP DATABASE IF EXISTS ' + recoveryName);
+        auxiliaryDatabases.splice(auxiliaryDatabases.indexOf(recoveryName), 1);
+      }
+      await startService();
+    }
+    const logout = await call('/typechoUsers/signOut', { origin: 'http://127.0.0.1:' + port,
+      method: 'POST', token: userToken });
+    assert.equal(logout.status, 200);
+    const [remainingBindings] = await adminConnection.query(`SELECT client_id FROM ${legacyPushTable}`);
+    assert.deepEqual(remainingBindings, []);
+    await stopService();
+    const [auditRows] = await adminConnection.query(`SELECT created_at FROM ${auditTable}`);
+    assert.deepEqual(auditRows.map((row) => Number(row.created_at)), [recentAt]);
   } finally {
     await stopService();
     auxiliaryDatabases.splice(auxiliaryDatabases.indexOf(databaseName), 1);

@@ -38,12 +38,19 @@ CREATE TABLE IF NOT EXISTS sms_codes (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
 CREATE TABLE IF NOT EXISTS timetables (
   uid INT UNSIGNED NOT NULL, payload LONGTEXT NOT NULL, updated_at BIGINT UNSIGNED NOT NULL,
-  PRIMARY KEY (uid), CONSTRAINT timetables_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+  PRIMARY KEY (uid), KEY timetable_admin_order (updated_at, uid),
+  CONSTRAINT timetables_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS timetable_history (
+  uid INT UNSIGNED NOT NULL, updated_at BIGINT UNSIGNED NOT NULL,
+  payload LONGTEXT NOT NULL, expires_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (uid, updated_at), KEY timetable_history_expiry (expires_at),
+  CONSTRAINT timetable_history_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
 CREATE TABLE IF NOT EXISTS shares (
-  code CHAR(6) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  code VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   uid INT UNSIGNED NULL, payload LONGTEXT NOT NULL, expires_at BIGINT UNSIGNED NOT NULL, created_at BIGINT UNSIGNED NOT NULL,
-  PRIMARY KEY (code), KEY shares_expiry (expires_at), KEY shares_uid (uid),
+  PRIMARY KEY (code), KEY shares_expiry (expires_at), KEY shares_uid (uid), KEY shares_admin_order (created_at, code),
   CONSTRAINT shares_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
 CREATE TABLE IF NOT EXISTS push_bindings (
@@ -51,13 +58,18 @@ CREATE TABLE IF NOT EXISTS push_bindings (
   client_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   app_type VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   updated_at BIGINT UNSIGNED NOT NULL,
-  PRIMARY KEY (uid, app_type), UNIQUE KEY push_client_unique (client_id),
+  session_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  PRIMARY KEY (client_id), KEY push_user_app (uid, app_type),
+  UNIQUE KEY push_session_app (session_hash, app_type),
+  CONSTRAINT push_session_fk FOREIGN KEY (session_hash) REFERENCES sessions(token_hash) ON DELETE CASCADE,
   CONSTRAINT push_user_fk FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
 CREATE TABLE IF NOT EXISTS admins (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  must_change_password TINYINT(1) NOT NULL DEFAULT 0,
+  role VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'owner',
   created_at BIGINT UNSIGNED NOT NULL,
   PRIMARY KEY (id), UNIQUE KEY admins_name (name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
@@ -79,6 +91,21 @@ CREATE TABLE IF NOT EXISTS edu_ai_log (
   notices SMALLINT UNSIGNED NOT NULL, outcome VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   duration_ms INT UNSIGNED NOT NULL, PRIMARY KEY (id),
   KEY edu_ai_log_uid_time (uid, created_at), KEY edu_ai_log_time (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
+CREATE TABLE IF NOT EXISTS edu_ai_jobs (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  uid INT UNSIGNED NOT NULL,
+  request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  request_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  created_at BIGINT UNSIGNED NOT NULL,
+  lease_until BIGINT UNSIGNED NOT NULL,
+  expires_at BIGINT UNSIGNED NOT NULL,
+  result LONGTEXT NULL,
+  error_status SMALLINT UNSIGNED NULL,
+  error_message VARCHAR(512) NULL,
+  error_code VARCHAR(64) NULL,
+  PRIMARY KEY (id), UNIQUE KEY edu_ai_request (uid, request_id),
+  KEY edu_ai_owner_recent (uid, created_at), KEY edu_ai_expiry (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=DYNAMIC;
 -- 账号可选绑定的邮箱。独立成表而不是给 users 加列：users 已是
 -- CREATE TABLE IF NOT EXISTS，给存量库补列不会生效，而 MySQL 5.7 没有

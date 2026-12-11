@@ -2,7 +2,8 @@
 
 const crypto = require('node:crypto');
 const { HttpError } = require('./http');
-const { tokenHash } = require('./db');
+const { decodeSettings } = require('./setting-secrets');
+const { tokenHash, reserveCodeSend, finishCodeSend } = require('./db');
 
 /**
  * 短信服务商。
@@ -179,7 +180,7 @@ async function resolveSmsSettings(env = process.env, db = null) {
   let saved = {};
   if (db) {
     const rows = await db.all("SELECT setting_key, value FROM app_settings WHERE setting_key LIKE 'sms.%'");
-    saved = Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+    saved = decodeSettings(env, rows);
   }
   const pick = (dbKey, envKey) => {
     const dbValue = saved[dbKey];
@@ -233,11 +234,23 @@ function smsCode(length) {
  */
 async function sendSmsCode(db, phone, settings) {
   if (!settings.configured) throw new HttpError(503, '短信服务尚未配置，请使用账号密码登录');
-  const existing = await db.get('SELECT last_sent_at FROM sms_codes WHERE phone = ?', [phone]);
-  const now = Date.now();
-  if (existing && now - existing.last_sent_at < settings.resendSeconds * 1000) {
-    throw new HttpError(429, '发送过于频繁，请稍后再试');
-  }
+  const reservation = await reserveCodeSend(db, `sms:${phone}`, settings.timeoutMs * 4 + 30_000, async (tx, now) => {
+    const existing = await tx.get('SELECT last_sent_at FROM sms_codes WHERE phone = ?', [phone]);
+    if (existing && now - Number(existing.last_sent_at) < settings.resendSeconds * 1000) {
+      throw new HttpError(429, '发送过于频繁，请稍后再试');
+    }
+  });
+  if (!reservation) throw new HttpError(429, '正在发送验证码，请稍后再试');
+  const code = await deliverSmsCode(phone, settings);
+  const saved = await finishCodeSend(db, reservation, (tx, now) => tx.run('INSERT INTO sms_codes(phone, code_hash, expires_at, attempts, last_sent_at) VALUES(?, ?, ?, 0, ?) ' +
+    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at)',
+  [phone, tokenHash(code), now + settings.ttlMs, now]));
+  if (!saved) throw new HttpError(503, '验证码发送状态已过期，请重新获取');
+  return { codeLength: settings.codeLength, ttlMs: settings.ttlMs };
+}
+
+async function deliverSmsCode(phone, settings) {
+  if (!settings.configured) throw new HttpError(503, '短信服务尚未配置，请使用账号密码登录');
   const code = smsCode(settings.codeLength);
   const { url, options } = buildSmsRequest(settings, phone, code);
   const parsed = new URL(url);
@@ -262,13 +275,10 @@ async function sendSmsCode(db, phone, settings) {
       throw new HttpError(502, typeof body?.msg === 'string' && body.msg ? `短信发送失败：${body.msg}` : '短信发送失败');
     }
   }
-  await db.run('INSERT INTO sms_codes(phone, code_hash, expires_at, attempts, last_sent_at) VALUES(?, ?, ?, 0, ?) ' +
-    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at)',
-  [phone, tokenHash(code), now + settings.ttlMs, now]);
-  return { codeLength: settings.codeLength, ttlMs: settings.ttlMs };
+  return code;
 }
 
 module.exports = {
   SMS_PROVIDERS, SMS_PROVIDER_URLS, SMS_DEFAULTS,
-  isSmsSettingKey, resolveSmsSettings, sendSmsCode, buildSmsRequest, smsCode, aliyunUrl, percentEncode
+  isSmsSettingKey, resolveSmsSettings, sendSmsCode, deliverSmsCode, buildSmsRequest, smsCode, aliyunUrl, percentEncode
 };

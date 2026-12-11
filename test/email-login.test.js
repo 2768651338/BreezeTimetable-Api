@@ -23,6 +23,7 @@ const { tokenHash } = require('../src/db');
 function fakeDb(settings = []) {
   const store = {
     email_codes: new Map(),
+    reservations: new Map(),
     users: [],
     user_emails: [],
     app_settings: settings,
@@ -36,6 +37,7 @@ function fakeDb(settings = []) {
       return store.app_settings[0] || null;
     }
     if (q.includes('SELECT * FROM email_codes')) return store.email_codes.get(args[0]) || null;
+    if (q.includes('FROM code_send_reservations')) return store.reservations.get(args[0]) || null;
     if (q.startsWith('SELECT * FROM users WHERE id')) {
       return store.users.find((item) => item.id === args[0]) || null;
     }
@@ -58,6 +60,17 @@ function fakeDb(settings = []) {
 
   const run = async (sql, args = []) => {
     const q = normalized(sql);
+    if (q.startsWith('INSERT INTO code_send_reservations')) {
+      const [key, id, expiresAt] = args;
+      store.reservations.set(key, { id, expires_at: expiresAt });
+      return { affectedRows: 1 };
+    }
+    if (q.startsWith('DELETE FROM code_send_reservations')) {
+      const [key, id, now] = args;
+      const reservation = store.reservations.get(key);
+      const matches = reservation?.id === id && reservation.expires_at > now;
+      return { affectedRows: matches && store.reservations.delete(key) ? 1 : 0 };
+    }
     if (q.startsWith('INSERT INTO email_codes')) {
       const [email, codeHash, expiresAt, lastSentAt, purpose] = args;
       store.email_codes.set(email, {
@@ -96,7 +109,8 @@ function fakeDb(settings = []) {
     },
     get,
     run,
-    transaction: async (action) => action({ get, run })
+    transaction: async (action) => action({ get, run }),
+    withLock: async (_label, action) => action({ transaction: async (callback) => callback({ get, run }) })
   };
 }
 

@@ -5,7 +5,13 @@
 // 只替换课程名/教师/地点为中性占位，避免个人信息进入版本控制。
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createApp } = require('../src/app');
 const { parseSchedule, parseQzTable, parseKingosoftTable, parseDeterministic, cellText } = require('../src/edu-parse');
+
+test('startup rejects unknown disabled education adapters', async () => {
+  await assert.rejects(createApp({ env: { EDU_DISABLED_SCHOOLS: 'gxstnu,unknown' } }),
+    /EDU_DISABLED_SCHOOLS 包含未知教务适配编号/);
+});
 
 const QZ_TABLE = `<table class="qz-weeklyTable"><thead class="qz-weeklyTable-thead"><tr class="qz-weeklyTable-tr">
 <th class="qz-weeklyTable-th qz-weeklyTable-label">周次</th>

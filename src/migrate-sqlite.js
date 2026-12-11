@@ -94,9 +94,10 @@ async function migrate(file, env = process.env) {
     // 新建的目标库会多出一张非迁移表，迁移被自己的 schema 挡在门外。
     const expectedTables = new Set([
       ...TABLES.map((table) => table.targetName || table.name),
-      'external_identities', 'campus_auth_requests', 'edu_ai_log', 'user_emails', 'email_codes'
+      'external_identities', 'campus_auth_requests', 'edu_ai_log', 'edu_ai_jobs', 'user_emails', 'email_codes', 'timetable_history'
     ]);
-    if (tableRows.length !== expectedTables.size || tableRows.some((row) => !expectedTables.has(row.table_name))) {
+    const dataTables = tableRows.filter((row) => !['schema_versions', 'code_send_reservations'].includes(row.table_name));
+    if (dataTables.length !== expectedTables.size || dataTables.some((row) => !expectedTables.has(row.table_name))) {
       throw new Error('MySQL 目标数据库包含非迁移目标表；拒绝写入');
     }
     for (const targetName of expectedTables) {

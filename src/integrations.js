@@ -2,6 +2,8 @@
 
 const crypto = require('node:crypto');
 const { HttpError } = require('./http');
+const { decodeSettings } = require('./setting-secrets');
+const { redactStudentFields } = require('./edu-ai');
 const { isSmsSettingKey, resolveSmsSettings, sendSmsCode } = require('./sms');
 const { isMailSettingKey, resolveMailSettings } = require('./mail');
 
@@ -46,7 +48,7 @@ async function resolveAiSettings(env = process.env, db = null) {
   let saved = {};
   if (db) {
     const rows = await db.all("SELECT setting_key, value FROM app_settings WHERE setting_key LIKE 'ai.%'");
-    saved = Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+    saved = decodeSettings(env, rows);
   }
   const pick = (dbKey, envKey) => {
     const dbValue = saved[dbKey];
@@ -78,7 +80,7 @@ async function aiSuggest(context, env, db = null) {
     method: 'POST', headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: settings.model, temperature: 0, response_format: { type: 'json_object' }, messages: [
       { role: 'system', content: '提取用户提供的教务课表。仅输出 JSON：{"courses":[{"courseName":"","teacher":"","location":"","dayIndex":0,"sections":{"start":1,"end":2},"weeks":[{"start":1,"end":16}]}]}。dayIndex 周一为0，周日为6；保留全部课程，不编造信息。' },
-      { role: 'user', content: context }
+      { role: 'user', content: redactStudentFields(context) }
     ] })
   }, settings.timeoutMs);
   const content = body.choices?.[0]?.message?.content;
@@ -93,10 +95,10 @@ function isIntegrationSettingKey(key) {
   return typeof key === 'string' && INTEGRATION_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
-async function savedSettings(db, prefix) {
+async function savedSettings(db, prefix, env) {
   if (!db) return {};
   const rows = await db.all('SELECT setting_key, value FROM app_settings WHERE setting_key LIKE ?', [prefix + '%']);
-  return Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+  return decodeSettings(env, rows);
 }
 
 function picker(saved, env) {
@@ -125,7 +127,7 @@ const UNIVERIFY_PROTOCOL_URLS = {
   gateway: ''
 };
 async function resolveUniVerifySettings(env = process.env, db = null) {
-  const saved = await savedSettings(db, 'univerify.');
+  const saved = await savedSettings(db, 'univerify.', env);
   const pick = picker(saved, env);
   const protocol = pick('univerify.protocol', 'UNIVERIFY_PROTOCOL');
   const settings = {
@@ -147,7 +149,7 @@ async function resolveUniVerifySettings(env = process.env, db = null) {
 
 /** 个推（推送）配置。服务端下发尚未实现，这里只做配置存取与后台展示。 */
 async function resolvePushSettings(env = process.env, db = null) {
-  const saved = await savedSettings(db, 'push.');
+  const saved = await savedSettings(db, 'push.', env);
   const pick = picker(saved, env);
   const settings = {
     appId: pick('push.appId', 'GETUI_APP_ID'),

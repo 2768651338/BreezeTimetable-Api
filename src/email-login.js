@@ -19,7 +19,7 @@
  */
 
 const crypto = require('node:crypto');
-const { tokenHash } = require('./db');
+const { tokenHash, reserveCodeSend, finishCodeSend, releaseCodeSend } = require('./db');
 const { HttpError } = require('./http');
 const { mailAddress, sendMail, buildCodeMail, mailCode, resolveMailSettings } = require('./mail');
 
@@ -75,6 +75,17 @@ function codeValue(value) {
   return code;
 }
 
+async function checkEmailCode(tx, address, code, purpose) {
+  const row = await tx.get('SELECT * FROM email_codes WHERE email = ? FOR UPDATE', [address]);
+  if (!row || row.purpose !== purpose || Number(row.expires_at) <= Date.now() || Number(row.attempts) >= CODE_ATTEMPTS) {
+    return false;
+  }
+  if (crypto.timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(tokenHash(code)))) return true;
+  await tx.run('UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?', [address]);
+  // 调用方必须在事务提交之后返回校验错误，否则失败次数也会回滚。
+  return false;
+}
+
 /**
  * 发送邮箱登录验证码，返回 resendSeconds / codeLength 供客户端倒计时与限长。
  * 不回显邮箱是否已注册。
@@ -84,22 +95,34 @@ async function requestLoginCode(db, env, form, req) {
   if (!settings.configured) throw new HttpError(503, '邮箱服务尚未配置，请联系管理员');
   const address = emailAddress(form.email);
   checkIpRate(clientIp(req));
-  const now = Date.now();
-  const recent = await db.get('SELECT last_sent_at FROM email_codes WHERE email = ?', [address]);
-  if (recent && now - Number(recent.last_sent_at) < settings.resendSeconds * 1000) {
-    throw new HttpError(429, '发送过于频繁，请稍后再试');
-  }
+  return sendEmailCode(db, settings, address, 'login');
+}
+
+async function sendEmailCode(db, settings, address, purpose) {
+  const reservation = await reserveCodeSend(db, `email:${address}`, settings.timeoutMs * 10 + 30_000, async (tx, now) => {
+    const recent = await tx.get('SELECT last_sent_at FROM email_codes WHERE email = ?', [address]);
+    if (recent && now - Number(recent.last_sent_at) < settings.resendSeconds * 1000) {
+      throw new HttpError(429, '发送过于频繁，请稍后再试');
+    }
+  });
+  if (!reservation) throw new HttpError(429, '正在发送验证码，请稍后再试');
   const code = mailCode(settings.codeLength);
   // 文案要说清用途：这封邮件可以直接登录账号，与「绑定邮箱」的措辞分开。
-  const mail = buildCodeMail(code, settings.ttlMs, {
+  const mail = buildCodeMail(code, settings.ttlMs, purpose === 'login' ? {
     title: '你正在登录或注册晚风课表账号，验证码为：',
     footer: '若非本人操作，请忽略本邮件，你的邮箱不会被使用。'
-  });
-  await sendMail(settings, { to: address, subject: mail.subject, text: mail.text });
-  await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at, purpose) ' +
+  } : undefined);
+  try {
+    await sendMail(settings, { to: address, subject: mail.subject, text: mail.text });
+  } catch (error) {
+    if (error.deliveryRejected) await releaseCodeSend(db, reservation);
+    throw error;
+  }
+  const saved = await finishCodeSend(db, reservation, (tx, now) => tx.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at, purpose) ' +
     'VALUES(?, ?, ?, 0, ?, ?) ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), ' +
     'expires_at = VALUES(expires_at), attempts = 0, last_sent_at = VALUES(last_sent_at), purpose = VALUES(purpose)',
-    [address, tokenHash(code), now + settings.ttlMs, now, 'login']);
+    [address, tokenHash(code), now + settings.ttlMs, now, purpose]));
+  if (!saved) throw new HttpError(503, '验证码发送状态已过期，请重新获取');
   return { resendSeconds: settings.resendSeconds, codeLength: settings.codeLength };
 }
 
@@ -112,16 +135,11 @@ async function loginWithEmailCode(db, env, form) {
   const address = emailAddress(form.email);
   const code = codeValue(form.code);
   const uid = await db.transaction(async (tx) => {
-    const row = await tx.get('SELECT * FROM email_codes WHERE email = ? FOR UPDATE', [address]);
-    const dead = !row || Number(row.expires_at) <= Date.now() || Number(row.attempts) >= CODE_ATTEMPTS;
-    if (dead || row.purpose !== 'login') throw new HttpError(403, '验证码错误或已失效');
-    if (!crypto.timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(tokenHash(code)))) {
-      await tx.run('UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?', [address]);
-      throw new HttpError(403, '验证码错误或已失效');
-    }
+    if (!await checkEmailCode(tx, address, code, 'login')) return null;
     await tx.run('DELETE FROM email_codes WHERE email = ?', [address]);
     return ensureEmailUser(tx, address);
   });
+  if (uid === null) throw new HttpError(403, '验证码错误或已失效');
   const user = await db.get('SELECT * FROM users WHERE id = ?', [uid]);
   if (!user || user.disabled) throw new HttpError(403, '账号已停用');
   return user;
@@ -158,6 +176,6 @@ async function ensureEmailUser(tx, address) {
 
 module.exports = {
   PURPOSES, CODE_ATTEMPTS,
-  emailAddress, codeValue, requestLoginCode, loginWithEmailCode, ensureEmailUser,
+  emailAddress, codeValue, checkEmailCode, requestLoginCode, sendEmailCode, loginWithEmailCode, ensureEmailUser,
   checkIpRate, clientIp, resetRateLimits
 };

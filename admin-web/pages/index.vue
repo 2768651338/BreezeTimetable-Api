@@ -11,7 +11,9 @@
   </div>
 </template>
 <script setup>
-const { token, name: adminName, mustChangePassword } = useAdmin()
+definePageMeta({ layout: false })
+
+const { request, setSession, homePath } = useAdmin()
 const name = ref('admin')
 const password = ref('')
 const error = ref('')
@@ -21,18 +23,9 @@ async function login() {
   error.value = ''
   loading.value = true
   try {
-    const response = await fetch('/admin/api/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ name: name.value, password: password.value }) })
-    const result = await response.json()
-    if (result.code !== 1) throw new Error(result.msg)
-    token.value = result.data.token
-    adminName.value = result.data.name
-    sessionStorage.setItem('adminToken', token.value)
-    sessionStorage.setItem('adminName', adminName.value)
-    mustChangePassword.value = result.data.mustChangePassword === true
-    if (mustChangePassword.value) sessionStorage.setItem('adminMustChangePassword', '1')
-    else sessionStorage.removeItem('adminMustChangePassword')
-    await navigateTo(mustChangePassword.value ? '/security' : '/dashboard')
+    const profile = await request('login', { name: name.value, password: password.value, sessionMode: 'cookie' })
+    setSession(profile)
+    await navigateTo(homePath.value)
   } catch (e) { error.value = e.message || '登录失败，请检查网络' }
   finally { loading.value = false }
 }

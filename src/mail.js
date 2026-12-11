@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const tls = require('node:tls');
 const { HttpError } = require('./http');
+const { decodeSettings } = require('./setting-secrets');
 
 /**
  * 邮件发信。
@@ -58,7 +59,7 @@ async function resolveMailSettings(env = process.env, db = null) {
   let saved = {};
   if (db) {
     const rows = await db.all("SELECT setting_key, value FROM app_settings WHERE setting_key LIKE 'mail.%'");
-    saved = Object.fromEntries(rows.map((row) => [row.setting_key, row.value]));
+    saved = decodeSettings(env, rows);
   }
   const pick = (dbKey, envKey) => {
     const dbValue = saved[dbKey];
@@ -174,7 +175,9 @@ class SmtpSession {
     const response = await this.read();
     if (!codes.includes(response.code)) {
       // 服务端错误详情有帮助，但不能把 AUTH 行里的密码回显出去。
-      throw new HttpError(502, `邮件服务${action}失败（${response.code}）`);
+      const error = new HttpError(502, `邮件服务${action}失败（${response.code}）`);
+      error.deliveryRejected = response.code >= 400 && response.code < 600;
+      throw error;
     }
     return response;
   }

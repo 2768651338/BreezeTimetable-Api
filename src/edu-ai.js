@@ -11,11 +11,14 @@ const PART_LIMIT = 7;
 const PART_CONCURRENCY = 3;
 const DEFAULT_PART_TIMEOUT_MS = 40_000;
 const TOTAL_TIMEOUT_MS = 120_000;
+const MODEL_RETRY_LIMIT = 2;
+const MODEL_RETRY_BASE_MS = 250;
 
 const SYSTEM_PROMPT = [
   '你是教务课表结构化解析器。输入是某个高校教务系统当前学期课表的可见内容，',
   '可能是一张二维课表（HTML 表格或纯文本），也可能是若干按星期切分的片段。',
   '只做信息提取，禁止推测、补全或编造任何信息。',
+  '不得把表头、星期标题、节次标题或学生信息当作课程；不得根据相邻行、常见课表格式或课程名称推断缺失的星期、节次、周次、教师或地点。',
   '',
   '输出严格 JSON：{"courses":[...],"notices":["..."]}',
   '每条课程字段：',
@@ -171,25 +174,25 @@ function parseModelJson(content, label) {
 }
 
 async function chat(messages, settings, signal) {
-  signal.throwIfAborted();
   const base = String(settings.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
   let body;
-  try {
-    body = await settings.request(`${base}/chat/completions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: settings.model,
-        temperature: 0,
-        response_format: { type: 'json_object' },
-        messages
-      }),
-      signal
-    }, settings.timeoutMs ?? DEFAULT_PART_TIMEOUT_MS);
-  } catch (error) {
-    if (error?.name === 'TimeoutError') throw new HttpError(504, 'AI 模型响应超时，未导入课程，请稍后重试');
-    if (error instanceof TypeError) throw new HttpError(502, '暂时无法连接 AI 模型，未导入课程，请稍后重试');
-    throw error;
+  for (let attempt = 0; attempt <= MODEL_RETRY_LIMIT; attempt += 1) {
+    signal.throwIfAborted();
+    try {
+      body = await settings.request(`${base}/chat/completions`, {
+        method: 'POST', headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: settings.model, temperature: 0, response_format: { type: 'json_object' }, messages }), signal
+      }, settings.timeoutMs ?? DEFAULT_PART_TIMEOUT_MS);
+      break;
+    } catch (error) {
+      const transient = error?.name === 'TimeoutError' || error instanceof TypeError || error?.status === 429 || error?.status >= 500;
+      if (!transient || attempt === MODEL_RETRY_LIMIT) {
+        if (error?.name === 'TimeoutError') throw new HttpError(504, 'AI 模型响应超时，未导入课程，请稍后重试');
+        if (error instanceof TypeError) throw new HttpError(502, '暂时无法连接 AI 模型，未导入课程，请稍后重试');
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, MODEL_RETRY_BASE_MS * 2 ** attempt));
+    }
   }
   const choice = body?.choices?.[0];
   if (!isCompleteChoice(choice)) {
@@ -217,12 +220,18 @@ const REPAIR_HINT = (error) => [
   '注意：weeks 元素只允许 start 与 end；节次与星期必须来自课表真实位置；不得编造。'
 ].join('\n');
 
+function redactStudentFields(content) {
+  // 兼容旧入口传来的 CRLF 和 CR 行尾，保留其他行的内容与换行。
+  return content.replace(/^[^\S\r\n]*(?:学生姓名|学生学号|学号)[^\S\r\n]*[:：][^\S\r\n]*\S[^\r\n]*$/gm, '');
+}
+
 /** 单次解析：首轮 + 最多一次有界自纠（仍整批成败）。 */
 async function parseOne(part, settings, limits, signal) {
   const label = part.dayIndex === null ? '' : `星期${'一二三四五六日'[part.dayIndex]}`;
+  const contentForModel = redactStudentFields(part.content);
   const userContent = part.dayIndex === null
-    ? part.content
-    : `以下是同一学期课表中「星期${'一二三四五六日'[part.dayIndex]}」一列的内容，只解析这一天的课程，dayIndex 固定为 ${part.dayIndex}。\n\n${part.content}`;
+    ? contentForModel
+    : `以下是同一学期课表中「星期${'一二三四五六日'[part.dayIndex]}」一列的内容，只解析这一天的课程，dayIndex 固定为 ${part.dayIndex}。\n\n${contentForModel}`;
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: userContent }
@@ -246,7 +255,7 @@ async function parseOne(part, settings, limits, signal) {
 
 function noticesOf(payload) {
   const list = Array.isArray(payload?.notices) ? payload.notices : [];
-  return list.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim().slice(0, 300));
+  return list.filter((item) => typeof item === 'string' && item.trim()).slice(0, 20).map((item) => item.trim().slice(0, 300));
 }
 
 /** 有界并发映射，避免第三方瞬时压力与服务端内存峰值。 */
@@ -323,5 +332,5 @@ async function parseTimetable(raw, settings, limits = {}, shutdownSignal) {
 
 module.exports = {
   WEEK_MAX, PART_LIMIT, SYSTEM_PROMPT,
-  sanitizeInput, normalizeEnvelope, validateCourses, dedupeCourses, parseTimetable, mapLimit, byteLength
+  sanitizeInput, redactStudentFields, normalizeEnvelope, validateCourses, dedupeCourses, parseTimetable, mapLimit, byteLength
 };

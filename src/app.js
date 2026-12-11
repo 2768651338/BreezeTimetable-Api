@@ -3,12 +3,12 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { createDatabase, tokenHash } = require('./db');
-const { hashPassword, verifyPassword, issueSession, requireUser } = require('./auth');
+const { hashPassword, verifyPasswordAsync, issueSession, requireUser } = require('./auth');
 const { HttpError, text, multilineText, safeJson, readBody, ok, fail } = require('./http');
 const { request, sendSms, aiSuggest, verifyUniVerify, resolveAiSettings,
   resolveSmsSettings, resolveMailSettings, resolveUniVerifySettings } = require('./integrations');
-const { mailAddress, sendMail, buildCodeMail, mailCode } = require('./mail');
-const { requestLoginCode, loginWithEmailCode } = require('./email-login');
+const { mailAddress } = require('./mail');
+const { emailAddress, codeValue, checkEmailCode, requestLoginCode, sendEmailCode, loginWithEmailCode } = require('./email-login');
 const { parseTimetable, PART_LIMIT } = require('./edu-ai');
 const { parseDeterministic } = require('./edu-parse');
 const { handleAdmin } = require('./admin');
@@ -63,6 +63,12 @@ const EDU_AI_DAY_MS = 86400_000;
 const EDU_AI_ACTIVE_LIMIT = 4;
 const EDU_AI_RESULT_LIMIT = 128;
 const EDU_AI_RESULT_TTL_MS = 5 * 60_000;
+const EDU_AI_LEASE_MS = 150_000;
+
+function eduAiJobStatus(job, now) {
+  if (job.result !== null) return 'completed';
+  return job.error_status !== null || Number(job.lease_until) <= now ? 'failed' : 'processing';
+}
 
 function checkEduAiRate(uid) {
   const now = Date.now();
@@ -102,46 +108,21 @@ async function emailStatus(db, env, uid) {
  * 邮箱可能被别人占用，这里不做「是否已被绑定」的预检：预检会把「谁绑了这个邮箱」
  * 泄漏给任何登录用户。真正的冲突在 bindEmail 的事务里以唯一键为准。
  */
-async function requestEmailCode(db, env, uid, form) {
+async function requestEmailCode(db, env, form) {
   const settings = await resolveMailSettings(env, db);
   if (!settings.configured) throw new HttpError(503, '邮箱服务尚未配置，请联系管理员');
   const address = mailAddress(form.email);
   if (!address) throw new HttpError(400, '邮箱格式无效');
-  const now = Date.now();
-  const recent = await db.get('SELECT last_sent_at FROM email_codes WHERE email = ?', [address]);
-  if (recent && now - Number(recent.last_sent_at) < settings.resendSeconds * 1000) {
-    throw new HttpError(429, '发送过于频繁，请稍后再试');
-  }
-  const code = mailCode(settings.codeLength);
-  const mail = buildCodeMail(code, settings.ttlMs);
-  await sendMail(settings, { to: address, subject: mail.subject, text: mail.text });
-  await db.run('INSERT INTO email_codes(email, code_hash, expires_at, attempts, last_sent_at, purpose) VALUES(?, ?, ?, 0, ?, ?) ' +
-    'ON DUPLICATE KEY UPDATE code_hash = VALUES(code_hash), expires_at = VALUES(expires_at), attempts = 0, ' +
-    'last_sent_at = VALUES(last_sent_at), purpose = VALUES(purpose)',
-    [address, tokenHash(code), now + settings.ttlMs, now, 'bind']);
-  return { resendSeconds: settings.resendSeconds, codeLength: settings.codeLength };
+  return sendEmailCode(db, settings, address, 'bind');
 }
 
 async function bindEmail(db, uid, form) {
-  const address = mailAddress(form.email);
-  if (!address) throw new HttpError(400, '邮箱格式无效');
-  if (typeof form.code !== 'string' || !new RegExp(`^\\d{4,8}$`).test(form.code.trim())) {
-    throw new HttpError(400, '验证码格式无效');
-  }
-  const code = form.code.trim();
-  return db.transaction(async (tx) => {
+  const address = emailAddress(form.email);
+  const code = codeValue(form.code);
+  const result = await db.transaction(async (tx) => {
     const owner = await tx.get('SELECT id, disabled FROM users WHERE id = ? FOR UPDATE', [uid]);
     if (!owner || owner.disabled) throw new HttpError(403, '账号已停用');
-    const row = await tx.get('SELECT * FROM email_codes WHERE email = ? FOR UPDATE', [address]);
-    if (!row || Number(row.expires_at) <= Date.now() || Number(row.attempts) >= 5) {
-      throw new HttpError(403, '验证码错误或已失效');
-    }
-    // 只认绑定用途的验证码：登录码可以进账号，不能拿来改绑定关系。
-    if (row.purpose !== 'bind') throw new HttpError(403, '验证码错误或已失效');
-    if (!crypto.timingSafeEqual(Buffer.from(row.code_hash), Buffer.from(tokenHash(code)))) {
-      await tx.run('UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?', [address]);
-      throw new HttpError(403, '验证码错误或已失效');
-    }
+    if (!await checkEmailCode(tx, address, code, 'bind')) return null;
     const taken = await tx.get('SELECT uid FROM user_emails WHERE email = ? AND uid <> ?', [address, uid]);
     if (taken) throw new HttpError(409, '该邮箱已被其他账号绑定');
     const now = Date.now();
@@ -151,6 +132,8 @@ async function bindEmail(db, uid, form) {
     await tx.run('DELETE FROM email_codes WHERE email = ?', [address]);
     return { bound: true, email: address, verified: true };
   });
+  if (result === null) throw new HttpError(403, '验证码错误或已失效');
+  return result;
 }
 
 async function loginResponse(db, user, env) {  if (user.disabled) throw new HttpError(403, '账号已停用');
@@ -196,13 +179,26 @@ async function cleanup(db) {
   await db.run('DELETE FROM sessions WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM sms_codes WHERE expires_at < ?', [now - 86400000]);
   await db.run('DELETE FROM email_codes WHERE expires_at < ?', [now - 86400000]);
+  await db.run('DELETE FROM code_send_reservations WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM shares WHERE expires_at <= ?', [now]);
+  await db.run('DELETE FROM timetable_history WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM admin_sessions WHERE expires_at <= ?', [now]);
   await db.run('DELETE FROM campus_auth_requests WHERE expires_at <= ?', [now]);
 }
 
 async function createApp(options = {}) {
   const env = { ...process.env, ...options.env };
+  const deterministicEduSchools = new Set(['guat', 'gxstnu', 'auto']);
+  const disabledEduSchools = new Set((env.EDU_DISABLED_SCHOOLS || '').split(',').map(id => id.trim()).filter(Boolean));
+  for (const id of disabledEduSchools) {
+    if (!deterministicEduSchools.has(id)) {
+      throw new Error('EDU_DISABLED_SCHOOLS 包含未知教务适配编号');
+    }
+  }
+  const aiLogDays = Number(env.EDU_AI_LOG_RETENTION_DAYS || 0);
+  if (!Number.isSafeInteger(aiLogDays) || (aiLogDays !== 0 && (aiLogDays < 7 || aiLogDays > 3650))) {
+    throw new Error('EDU_AI_LOG_RETENTION_DAYS 必须为 0 或 7 到 3650 的整数');
+  }
   for (const key of ['SESSION_DAYS', 'SHARE_DAYS']) {
     const value = Number(env[key] || 30);
     if (!Number.isSafeInteger(value) || value < 1 || value > 3650) throw new Error(key + ' 必须为 1 到 3650 的整数');
@@ -223,15 +219,29 @@ async function createApp(options = {}) {
     }
   } catch (error) { if (!options.db) await db.close(); throw error; }
 
-  const eduAiJobs = new Map();
-  const eduAiActive = new Set();
-  const eduAiShutdown = new AbortController();
-  const removeExpiredEduAiJobs = () => {
+  const shareRequestsByPeer = new Map();
+  let shareWindowEndsAt = 0;
+  let shareRequestsTotal = 0;
+  function limitShareImport(req, res) {
     const now = Date.now();
-    for (const [id, job] of eduAiJobs) {
-      if (job.expiresAt <= now) eduAiJobs.delete(id);
+    if (now >= shareWindowEndsAt) {
+      shareWindowEndsAt = now + 60000;
+      shareRequestsTotal = 0;
+      shareRequestsByPeer.clear();
     }
-  };
+    const peer = req.socket.remoteAddress || '';
+    const requests = shareRequestsByPeer.get(peer) || 0;
+    if (requests >= 60 || shareRequestsTotal >= 600) {
+      res.setHeader('Retry-After', Math.ceil((shareWindowEndsAt - now) / 1000));
+      throw new HttpError(429, '分享口令查询过于频繁，请稍后重试');
+    }
+    shareRequestsByPeer.set(peer, requests + 1);
+    shareRequestsTotal++;
+  }
+
+  const eduAiActive = new Set();
+  const eduAiTasks = new Set();
+  const eduAiShutdown = new AbortController();
 
   async function runEduAi(uid, raw, settings, limits, signal) {
     const started = Date.now();
@@ -252,7 +262,16 @@ async function createApp(options = {}) {
   }
 
   const server = http.createServer({ maxHeaderSize: 16384, requestTimeout: 30000, headersTimeout: 15000 }, async (req, res) => {
+    const traceId = crypto.randomUUID();
+    res.setHeader('X-Request-ID', traceId);
     let route;
+    let eduAiJobId;
+    const startedAt = Date.now();
+    res.once('finish', () => {
+      if (res.statusCode < 400) return;
+      console.info('api.error', JSON.stringify({ requestId: traceId, jobId: eduAiJobId, status: res.statusCode,
+        durationMs: Date.now() - startedAt }));
+    });
     try {
       const url = new URL(req.url, 'http://localhost'); route = url.pathname;
       if (url.search.length > 4096) throw new HttpError(414, '请求地址过长');
@@ -272,7 +291,7 @@ async function createApp(options = {}) {
         const name = text(params.name, 100, '用户名', true);
         if (typeof params.password !== 'string' || params.password.length > 1024) throw new HttpError(400, '密码格式无效');
         const found = await db.get('SELECT * FROM users WHERE name = ?', [name]);
-        if (!found || !verifyPassword(params.password, found.password_hash)) throw new HttpError(403, '用户名或密码错误');
+        if (!found || !(await verifyPasswordAsync(params.password, found.password_hash))) throw new HttpError(403, '用户名或密码错误');
         ok(res, await loginResponse(db, found, env)); return;
       }
       if (route === '/sms/sendCode' && req.method === 'POST') { await sendSms(db, phoneNumber(form.phone)); ok(res, null); return; }
@@ -310,9 +329,29 @@ async function createApp(options = {}) {
         ok(res, { ...await loginResponse(db, result.user, env), created: result.created }); return;
       }
 
-      const publicRoute = ['/timetable/shareCode', '/timetable/importCode', '/timetable/classmates'].includes(route);
+      const publicRoute = ['/timetable/shareCode', '/timetable/importCode'].includes(route);
       if (!user && !publicRoute) throw new HttpError(401, '用户未登录或Token验证失败');
       if (user?.disabled) throw new HttpError(403, '账号已停用');
+      if (route === '/account/export' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = await db.transaction(async (tx) => {
+          const profile = await tx.get('SELECT id AS uid, name, phone, created_at AS createdAt FROM users WHERE id = ? AND disabled = 0 FOR UPDATE', [user.uid]);
+          if (!profile) throw new HttpError(403, '账号已停用');
+          const session = await tx.get('SELECT token_hash FROM sessions WHERE token_hash = ? AND uid = ? AND expires_at > ? FOR UPDATE',
+            [user.token_hash, user.uid, Date.now()]);
+          if (!session) throw new HttpError(401, '请重新登录');
+          const email = await tx.get('SELECT email, verified, created_at AS createdAt FROM user_emails WHERE uid = ?', [user.uid]);
+          const campusBindings = await tx.all('SELECT issuer, created_at AS createdAt FROM external_identities WHERE uid = ? ORDER BY issuer', [user.uid]);
+          const timetable = await tx.get('SELECT payload AS data, updated_at AS updated FROM timetables WHERE uid = ?', [user.uid]);
+          const exportedAt = Date.now();
+          const timetableHistory = await tx.all('SELECT payload AS data, updated_at AS updated, expires_at AS expiresAt FROM timetable_history WHERE uid = ? AND expires_at > ? ORDER BY updated_at DESC LIMIT 5',
+            [user.uid, exportedAt]);
+          const shares = await tx.all('SELECT created_at AS createdAt, expires_at AS expiresAt FROM shares WHERE uid = ? AND expires_at > ? ORDER BY created_at DESC, code LIMIT 100',
+            [user.uid, exportedAt]);
+          return { version: 1, exportedAt, profile, email, campusBindings, timetable, timetableHistory, shares };
+        });
+        ok(res, result); return;
+      }
       if (route === '/account/campus' && req.method === 'GET') { ok(res, await campusStatus(db, env, user.uid)); return; }
       if (route === '/account/campus/request' && req.method === 'POST') {
         ok(res, await createCampusRequest(db, form, env, user)); return;
@@ -322,7 +361,7 @@ async function createApp(options = {}) {
       }
       if (route === '/account/email' && req.method === 'GET') { ok(res, await emailStatus(db, env, user.uid)); return; }
       if (route === '/account/email/code' && req.method === 'POST') {
-        ok(res, await requestEmailCode(db, env, user.uid, form)); return;
+        ok(res, await requestEmailCode(db, env, form)); return;
       }
       if (route === '/account/email/bind' && req.method === 'POST') {
         ok(res, await bindEmail(db, user.uid, form)); return;
@@ -341,7 +380,17 @@ async function createApp(options = {}) {
         await db.transaction(async (tx) => {
           await tx.get('SELECT id FROM users WHERE id = ? FOR UPDATE', [user.uid]);
           await tx.run('DELETE FROM sessions WHERE token_hash = ?', [user.token_hash]);
+        }); ok(res, null); return;
+      }
+      if (route === '/typechoUsers/signOutAll' && req.method === 'POST') {
+        await db.transaction(async (tx) => {
+          const account = await tx.get('SELECT id, disabled FROM users WHERE id = ? FOR UPDATE', [user.uid]);
+          if (!account || account.disabled) throw new HttpError(403, '账号已停用');
+          const session = await tx.get('SELECT token_hash FROM sessions WHERE token_hash = ? AND uid = ? AND expires_at > ? FOR UPDATE',
+            [user.token_hash, user.uid, Date.now()]);
+          if (!session) throw new HttpError(401, '请重新登录');
           await tx.run("DELETE FROM push_bindings WHERE uid = ? AND app_type = 'timetable'", [user.uid]);
+          await tx.run('DELETE FROM sessions WHERE uid = ?', [user.uid]);
         }); ok(res, null); return;
       }
       if (route === '/typechoUsers/setClientId' && req.method === 'POST') {
@@ -350,9 +399,16 @@ async function createApp(options = {}) {
         await db.transaction(async (tx) => {
           const current = await tx.get('SELECT id, disabled FROM users WHERE id = ? FOR UPDATE', [user.uid]);
           if (!current || current.disabled) throw new HttpError(403, '账号已停用');
-          if (previous) await tx.run("DELETE FROM push_bindings WHERE client_id = ? AND uid = ? AND app_type = 'timetable'", [previous, user.uid]);
-          await tx.run("DELETE FROM push_bindings WHERE uid = ? AND app_type = 'timetable'", [user.uid]);
-          if (clientId) await tx.run("INSERT INTO push_bindings(uid, client_id, app_type, updated_at) VALUES(?, ?, 'timetable', ?)", [user.uid, clientId, Date.now()]);
+          const session = await tx.get('SELECT token_hash FROM sessions WHERE token_hash = ? AND uid = ? AND expires_at > ? FOR UPDATE',
+            [user.token_hash, user.uid, Date.now()]);
+          if (!session) throw new HttpError(401, '请重新登录');
+          await tx.run("DELETE FROM push_bindings WHERE session_hash = ? AND app_type = 'timetable'", [user.token_hash]);
+          if (previous) await tx.run("DELETE FROM push_bindings WHERE client_id = ? AND uid = ? AND app_type = 'timetable' AND session_hash IS NULL", [previous, user.uid]);
+          if (clientId) {
+            await tx.run("DELETE FROM push_bindings WHERE client_id = ? AND uid = ? AND app_type = 'timetable'", [clientId, user.uid]);
+            await tx.run("INSERT INTO push_bindings(uid, client_id, app_type, updated_at, session_hash) VALUES(?, ?, 'timetable', ?, ?)",
+              [user.uid, clientId, Date.now(), user.token_hash]);
+          }
         }); ok(res, null, { pushAppType: 'timetable' }); return;
       }
       if (route === '/timetable/sync' && req.method === 'POST') {
@@ -366,6 +422,14 @@ async function createApp(options = {}) {
           const currentVersion = current?.updated_at || 0;
           if ((base === null && current) || (base !== null && base !== currentVersion)) return { conflict: currentVersion };
           const updatedAt = Math.max(Math.floor(Date.now() / 1000), currentVersion + 1);
+          if (current) {
+            const now = Date.now();
+            await tx.run('INSERT INTO timetable_history(uid, updated_at, payload, expires_at) SELECT uid, updated_at, payload, ? FROM timetables WHERE uid = ?',
+              [now + 30 * 86400000, user.uid]);
+            await tx.run('DELETE FROM timetable_history WHERE uid = ? AND expires_at <= ?', [user.uid, now]);
+            const oldest = await tx.get('SELECT updated_at FROM timetable_history WHERE uid = ? ORDER BY updated_at DESC LIMIT 1 OFFSET 5', [user.uid]);
+            if (oldest) await tx.run('DELETE FROM timetable_history WHERE uid = ? AND updated_at <= ?', [user.uid, oldest.updated_at]);
+          }
           await tx.run('INSERT INTO timetables(uid, payload, updated_at) VALUES(?, ?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload), updated_at = VALUES(updated_at)', [user.uid, payload, updatedAt]);
           return { updatedAt };
         });
@@ -373,73 +437,120 @@ async function createApp(options = {}) {
         else ok(res, null, result); return;
       }
       if (route === '/timetable/get' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
+        if (url.searchParams.has('version')) {
+          const version = Number(url.searchParams.get('version'));
+          if (!Number.isSafeInteger(version) || version < 1) throw new HttpError(400, '备份版本无效');
+          const historical = await db.get('SELECT payload, updated_at FROM timetable_history WHERE uid = ? AND updated_at = ? AND expires_at > ?',
+            [user.uid, version, Date.now()]);
+          if (!historical) throw new HttpError(404, '该备份版本不存在或已过期');
+          ok(res, { data: historical.payload, updated: historical.updated_at }); return;
+        }
         const row = await db.get('SELECT * FROM timetables WHERE uid = ?', [user.uid]);
         if (!row) throw new HttpError(404, '云端暂无课表备份');
         ok(res, { data: row.payload, updated: row.updated_at }); return;
       }
+      if (route === '/timetable/history' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
+        const versions = await db.all('SELECT updated_at AS updated, expires_at AS expiresAt FROM timetable_history WHERE uid = ? AND expires_at > ? ORDER BY updated_at DESC LIMIT 5',
+          [user.uid, Date.now()]);
+        ok(res, versions); return;
+      }
       if (route === '/timetable/shareCode' && req.method === 'POST') {
+        const longCode = form.format === 'long';
+        if (longCode && !user) throw new HttpError(401, '请登录后创建新版分享');
         const payload = snapshot(form.params); const now = Date.now();
+        const days = Number(env.SHARE_DAYS || 7);
+        const expiresAt = now + (Number.isFinite(days) && days > 0 ? days : 7) * 86400000;
         for (let attempt = 0; attempt < 8; attempt++) {
-          const code = crypto.randomBytes(5).toString('hex').slice(0, 6).toUpperCase();
+          const code = crypto.randomBytes(longCode ? 16 : 3).toString('hex').toUpperCase();
           try {
-            await db.run('INSERT INTO shares(code, uid, payload, expires_at, created_at) VALUES(?, ?, ?, ?, ?)', [code, user?.uid || null, payload, now + Number(env.SHARE_DAYS || 30) * 86400000, now]);
-            ok(res, { shareCode: code }); return;
+            await db.run('INSERT INTO shares(code, uid, payload, expires_at, created_at) VALUES(?, ?, ?, ?, ?)', [code, user?.uid || null, payload, expiresAt, now]);
+            ok(res, { shareCode: code, expiresAt }); return;
           } catch (error) { if (error.code !== 'ER_DUP_ENTRY') throw error; }
         }
         throw new HttpError(503, '分享口令生成繁忙，请重试');
       }
+      if (route === '/timetable/shares' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
+        const rows = await db.all('SELECT code, created_at, expires_at FROM shares WHERE uid = ? AND expires_at > ? ORDER BY created_at DESC, code LIMIT 100', [user.uid, Date.now()]);
+        ok(res, { rows }); return;
+      }
+      if (route === '/timetable/shares/revoke' && req.method === 'POST') {
+        const code = text(form.shareCode, 32, '分享口令', true).toUpperCase();
+        if (!/^(?:[A-Z0-9]{6}|[A-F0-9]{32})$/.test(code)) throw new HttpError(400, '分享口令格式无效');
+        const result = await db.run('DELETE FROM shares WHERE code = ? AND uid = ?', [code, user.uid]);
+        if (!result.affectedRows) throw new HttpError(404, '分享不存在');
+        ok(res, null); return;
+      }
       if (route === '/timetable/importCode' && req.method === 'GET') {
-        const code = text(url.searchParams.get('shareCode'), 6, '分享口令', true).toUpperCase();
-        if (!/^[A-Z0-9]{6}$/.test(code)) throw new HttpError(400, '分享口令格式无效');
+        res.setHeader('Cache-Control', 'no-store');
+        limitShareImport(req, res);
+        const code = text(url.searchParams.get('shareCode'), 32, '分享口令', true).toUpperCase();
+        if (!/^(?:[A-Z0-9]{6}|[A-F0-9]{32})$/.test(code)) throw new HttpError(400, '分享口令格式无效');
         const row = await db.get('SELECT payload FROM shares WHERE code = ? AND expires_at > ?', [code, Date.now()]);
         if (!row) throw new HttpError(404, '口令无效或已过期');
         ok(res, { data: row.payload }); return;
       }
       if (route === '/timetable/classmates' && req.method === 'GET') {
-        const name = text(url.searchParams.get('courseName'), 200, '课程名称', true);
-        const section = text(url.searchParams.get('sectionLabel') || '', 100, '节次');
-        const teacher = text(url.searchParams.get('teacher') || '', 100, '教师');
-        const range = /^第(\d+)(?:-(\d+))?节$/.exec(section);
-        if (section && !range) throw new HttpError(400, '节次格式无效');
-        const rows = user ? await db.all('SELECT payload FROM timetables WHERE uid <> ?', [user.uid]) : await db.all('SELECT payload FROM timetables');
-        let count = 0;
-        for (const row of rows) {
-          const payload = JSON.parse(row.payload);
-          const found = Object.values(payload.allTimetables || {}).some((week) => Array.isArray(week) && week.some((line) =>
-            Array.isArray(line) && line.some((cell) => cell && cell.name === name && (cell.teacher || '') === teacher &&
-              (!range || (cell.nativeStartSection === Number(range[1]) && cell.nativeEndSection === Number(range[2] || range[1]))))));
-          if (found) count++;
-        } ok(res, { count, countText: count ? '约 ' + count + ' 人' : '' }); return;
+        res.setHeader('Cache-Control', 'no-store');
+        ok(res, { available: false, count: null, countText: '' }); return;
       }
       if (route === '/userRelation/myRelation' && req.method === 'GET') { ok(res, { hasRelation: false }); return; }
       if (route === '/userRelation/partnerTimetable' && req.method === 'GET') throw new HttpError(404, '暂无伙伴关系');
       if (route === '/exam/myExams' && req.method === 'GET') { ok(res, { list: [] }); return; }
       if (route === '/timetable/parseEdu' && req.method === 'POST') {
         const school = text(form.schoolId, 50, '学校', true);
+        if (disabledEduSchools.has(school)) {
+          throw new HttpError(410, '该教务导入方式已停用，请返回选择其他导入方式');
+        }
         const page = multilineText(form.html, 2 * 1024 * 1024, '课表页面', true);
         // 已适配学校走服务端确定性解析：不消耗 AI 额度，也不把课表交给第三方模型。
-        if (school === 'guat' || school === 'gxstnu' || school === 'auto') {
+        if (deterministicEduSchools.has(school)) {
           const parsed = parseDeterministic(page);
           ok(res, { courses: parsed.courses, system: parsed.system }); return;
         }
-        const content = await aiSuggest(page, env, db); ok(res, { courses: JSON.parse(content).courses }); return;
+        throw new HttpError(422, '该学校暂无直接解析适配，请使用应用内的 AI 课表导入入口');
       }
       if (route === '/gpt/aiSuggest' && req.method === 'POST') {
         if (text(form.scene, 50, '场景', true) !== 'timetable') throw new HttpError(400, '不支持的 AI 场景');
-        ok(res, { content: await aiSuggest(multilineText(form.context, 200 * 1024, '内容', true), env, db) }); return;
+        const context = multilineText(form.context, 200 * 1024, '内容', true);
+        if (/<(?:\/?[a-z][\w:-]*(?=[\s/>])|[!?])/i.test(context)) {
+          throw new HttpError(422, '旧版 AI 接口只接受课表文本，请使用应用内的 AI 课表导入入口');
+        }
+        ok(res, { content: await aiSuggest(context, env, db) }); return;
       }
       if (route === '/timetable/eduAiInfo' && req.method === 'GET') {
         const settings = await resolveAiSettings(env, db);
-        ok(res, { enabled: settings.configured, maxInputBytes: settings.maxInputBytes, maxParts: PART_LIMIT }); return;
+        res.setHeader('Cache-Control', 'no-store');
+        ok(res, {
+          enabled: settings.configured, maxInputBytes: settings.maxInputBytes, maxParts: PART_LIMIT,
+          courseProtocolVersion: 1, disabledSchoolIds: [...disabledEduSchools]
+        }); return;
       }
       if (route === '/timetable/eduAiResult' && req.method === 'GET') {
-        removeExpiredEduAiJobs();
-        const job = eduAiJobs.get(url.searchParams.get('jobId'));
-        if (!job || job.owner !== user.uid) throw new HttpError(404, 'AI 解析任务已失效，请重新解析课表');
-        if (job.error) throw job.error;
-        ok(res, job.result ? { status: 'completed', ...job.result } : { status: 'processing' }); return;
+        res.setHeader('Cache-Control', 'no-store');
+        const now = Date.now();
+        const job = await db.get('SELECT id, result, error_status, error_message, error_code, lease_until FROM edu_ai_jobs WHERE id = ? AND uid = ? AND expires_at > ?',
+          [url.searchParams.get('jobId'), user.uid, now]);
+        if (!job) throw new HttpError(404, 'AI 解析任务已失效，请重新解析课表');
+        eduAiJobId = job.id;
+        if (job.error_status !== null) throw new HttpError(job.error_status, job.error_message, JSON.parse(job.error_code));
+        const status = eduAiJobStatus(job, now);
+        if (status === 'failed') throw new HttpError(503, '上次解析已中断，未导入课程，请重新解析');
+        ok(res, status === 'completed' ? { status, ...JSON.parse(job.result) } : { status }); return;
+      }
+      if (route === '/timetable/eduAiCurrent' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
+        const now = Date.now();
+        const job = await db.get('SELECT id, lease_until, error_status, IF(result IS NULL, NULL, 1) AS result FROM edu_ai_jobs WHERE uid = ? AND expires_at > ? ORDER BY created_at DESC, id DESC LIMIT 1',
+          [user.uid, now]);
+        ok(res, job ? { jobId: job.id, status: eduAiJobStatus(job, now) } : null); return;
       }
       if (route === '/timetable/parseEduAi' && req.method === 'POST') {
+        if (form.courseProtocolVersion !== undefined && form.courseProtocolVersion !== '1') {
+          throw new HttpError(400, '不支持该课表解析协议版本，请更新应用后重试');
+        }
         const settings = await resolveAiSettings(env, db);
         if (!settings.configured) throw new HttpError(503, 'AI 服务尚未配置');
         const raw = multilineText(form.content, 1024 * 1024, '课表内容', true);
@@ -458,35 +569,69 @@ async function createApp(options = {}) {
           throw new HttpError(400, '本地时间模板节数无效');
         }
         if (eduAiShutdown.signal.aborted) throw eduAiShutdown.signal.reason;
-        if (eduAiActive.has(user.uid)) throw new HttpError(429, '已有课表解析任务正在处理，请稍后重试');
-        if (eduAiActive.size >= EDU_AI_ACTIVE_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
+        const requestId = form.async === '1' ? form.requestId : undefined;
+        if (requestId !== undefined && (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{16,80}$/.test(requestId))) {
+          throw new HttpError(400, 'AI 解析请求标识无效');
+        }
+        const requestHash = crypto.createHash('sha256')
+          .update(JSON.stringify([1, raw, limits.maxWeek, limits.sectionCount])).digest('hex');
         if (form.async === '1') {
-          removeExpiredEduAiJobs();
-          if (eduAiJobs.size >= EDU_AI_RESULT_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
-          checkEduAiRate(user.uid);
-          const jobId = crypto.randomUUID();
-          const job = { owner: user.uid, expiresAt: Infinity, result: null, error: null };
-          eduAiJobs.set(jobId, job);
-          eduAiActive.add(user.uid);
-          ok(res, { status: 'processing', jobId });
-          void runEduAi(user.uid, raw, settings, limits, eduAiShutdown.signal).then((result) => {
-            job.result = result;
-          }, (error) => {
-            job.error = error instanceof HttpError
-              ? new HttpError(error.status, error.message, error.code)
-              : new HttpError(500, 'AI 解析失败，未导入课程，请稍后重试');
-          }).finally(() => {
-            job.expiresAt = Date.now() + EDU_AI_RESULT_TTL_MS;
-            eduAiActive.delete(user.uid);
+          const job = await db.withLock('edu-ai-admission', async (tx) => {
+            const now = Date.now();
+            await tx.run('DELETE FROM edu_ai_jobs WHERE expires_at <= ?', [now]);
+            if (requestId !== undefined) {
+              const existing = await tx.get('SELECT id, request_hash, lease_until, error_status, IF(result IS NULL, NULL, 1) AS result FROM edu_ai_jobs WHERE uid = ? AND request_id = ?', [user.uid, requestId]);
+              if (existing) {
+                if (existing.request_hash !== requestHash) throw new HttpError(409, '该请求标识已用于另一份课表');
+                return { jobId: existing.id, status: eduAiJobStatus(existing, now), created: false };
+              }
+            }
+            const merged = await tx.get('SELECT id, request_hash, lease_until, error_status, IF(result IS NULL, NULL, 1) AS result FROM edu_ai_jobs WHERE uid = ? AND request_hash = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1', [user.uid, requestHash, now]);
+            if (merged) return { jobId: merged.id, status: eduAiJobStatus(merged, now), created: false };
+            const active = await tx.get('SELECT COUNT(*) AS total, SUM(uid = ?) AS owned FROM edu_ai_jobs WHERE lease_until > ? AND result IS NULL AND error_status IS NULL', [user.uid, now]);
+            if (eduAiActive.has(user.uid) || Number(active.owned) > 0) throw new HttpError(429, '已有课表解析任务正在处理，请稍后重试');
+            const retained = await tx.get('SELECT COUNT(*) AS total FROM edu_ai_jobs');
+            if (Number(active.total) + eduAiActive.size >= EDU_AI_ACTIVE_LIMIT || Number(retained.total) >= EDU_AI_RESULT_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
+            checkEduAiRate(user.uid);
+            const jobId = crypto.randomUUID();
+            const leaseUntil = now + EDU_AI_LEASE_MS;
+            await tx.run('INSERT INTO edu_ai_jobs (id, uid, request_id, request_hash, created_at, lease_until, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              [jobId, user.uid, requestId ?? null, requestHash, now, leaseUntil, leaseUntil + EDU_AI_RESULT_TTL_MS]);
+            return { jobId, status: 'processing', created: true };
           });
+          console.info('edu_ai.accepted', JSON.stringify({ requestId: traceId, jobId: job.jobId, created: job.created }));
+          if (job.created) {
+            const task = runEduAi(user.uid, raw, settings, limits, eduAiShutdown.signal).then((result) =>
+              db.run('UPDATE edu_ai_jobs SET result = ?, expires_at = ? WHERE id = ? AND lease_until > ?',
+                [JSON.stringify(result), Date.now() + EDU_AI_RESULT_TTL_MS, job.jobId, Date.now()]), (error) => {
+              const failure = error instanceof HttpError ? error : new HttpError(500, 'AI 解析失败，未导入课程，请稍后重试');
+              return db.run('UPDATE edu_ai_jobs SET error_status = ?, error_message = ?, error_code = ?, expires_at = ? WHERE id = ? AND lease_until > ?',
+                [failure.status, failure.message.slice(0, 512), JSON.stringify(failure.code), Date.now() + EDU_AI_RESULT_TTL_MS, job.jobId, Date.now()]);
+            }).then((write) => {
+              if (!write.affectedRows) {
+                console.warn('edu_ai.store_skipped', JSON.stringify({ requestId: traceId, jobId: job.jobId }));
+              }
+            }).catch((error) => console.error('edu_ai.store_failed', JSON.stringify({
+              requestId: traceId, jobId: job.jobId, type: error?.code || error?.name || 'Error'
+            })))
+              .finally(() => eduAiTasks.delete(task));
+            eduAiTasks.add(task);
+          }
+          ok(res, { status: job.status, jobId: job.jobId });
           return;
         }
-        checkEduAiRate(user.uid);
+        await db.withLock('edu-ai-admission', async (tx) => {
+          const active = await tx.get('SELECT COUNT(*) AS total, SUM(uid = ?) AS owned FROM edu_ai_jobs WHERE lease_until > ? AND result IS NULL AND error_status IS NULL', [user.uid, Date.now()]);
+          if (eduAiActive.has(user.uid) || Number(active.owned) > 0) throw new HttpError(429, '已有课表解析任务正在处理，请稍后重试');
+          if (Number(active.total) + eduAiActive.size >= EDU_AI_ACTIVE_LIMIT) throw new HttpError(429, 'AI 解析繁忙，请稍后重试');
+          checkEduAiRate(user.uid);
+          eduAiActive.add(user.uid);
+        });
         const disconnected = new AbortController();
+        if (res.destroyed) disconnected.abort(new HttpError(499, '客户端已断开连接'));
         res.once('close', () => {
           if (!res.writableFinished) disconnected.abort(new HttpError(499, '客户端已断开连接'));
         });
-        eduAiActive.add(user.uid);
         try {
           const signal = AbortSignal.any([eduAiShutdown.signal, disconnected.signal]);
           ok(res, await runEduAi(user.uid, raw, settings, limits, signal)); return;
@@ -497,25 +642,40 @@ async function createApp(options = {}) {
       throw new HttpError(404, '接口不存在');
     } catch (error) {
       if (res.headersSent) { res.end(); return; }
-      if (error instanceof HttpError) fail(res, error.status, error.message, error.code);
+      if (error instanceof HttpError) {
+        if (error.retryAfterSeconds) res.setHeader('Retry-After', error.retryAfterSeconds);
+        fail(res, error.status, error.message, error.code);
+      }
       else if (error?.code === 'ER_DUP_ENTRY') fail(res, 409, '该数据已被使用，请刷新后重试');
       else {
-        console.error('[' + new Date().toISOString() + '] ' + req.method + ' ' + (route || req.url) + ': ' + (error?.code || error?.name || 'Error'));
+        console.error('api.exception', JSON.stringify({ requestId: traceId, type: error?.code || error?.name || 'Error' }));
         fail(res, 500, '服务器处理失败，请稍后重试');
       }
     }
   });
   let cleaning = null;
-  const timer = setInterval(() => {
-    if (!cleaning) cleaning = cleanup(db).catch((error) => console.error('会话清理失败：' + (error.code || error.name))).finally(() => { cleaning = null; });
-  }, 3600000);
-  const eduAiCleanup = setInterval(removeExpiredEduAiJobs, 60_000);
+  const runCleanup = () => {
+    if (cleaning) return;
+    cleaning = (async () => {
+      await cleanup(db);
+      if (aiLogDays) {
+        await db.run('DELETE FROM edu_ai_log WHERE created_at < ? ORDER BY created_at LIMIT 1000',
+          [Date.now() - aiLogDays * 86400000]);
+      }
+    })().catch((error) => console.error('过期数据清理失败：' + (error.code || error.name)))
+      .finally(() => { cleaning = null; });
+  };
+  const timer = setInterval(runCleanup, 3600000);
+  if (aiLogDays) runCleanup();
+  const eduAiCleanup = setInterval(() => {
+    void db.run('DELETE FROM edu_ai_jobs WHERE expires_at <= ?', [Date.now()])
+      .catch((error) => console.error('AI 任务清理失败：' + (error.code || error.name)));
+  }, 60_000);
   timer.unref();
   eduAiCleanup.unref();
   const stopEduAi = () => {
     clearInterval(eduAiCleanup);
     eduAiShutdown.abort(new HttpError(503, 'AI 解析服务正在重启，请稍后重试'));
-    eduAiJobs.clear();
   };
   server.once('close', () => {
     clearInterval(timer);
@@ -526,6 +686,7 @@ async function createApp(options = {}) {
     stopEduAi();
     if (server.listening) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     if (cleaning) await cleaning;
+    await Promise.all(eduAiTasks);
     await db.close();
   };
   server.keepAliveTimeout = 5000;
